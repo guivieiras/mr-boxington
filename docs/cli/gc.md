@@ -13,6 +13,9 @@ An evicted object is rebuilt when a build needs it again.
 - **`--max-size <SIZE>`** — Size the action store may occupy afterwards, such as `20GiB`.
 
   Defaults to `gc.max_size`. Managed targets, learned incremental state, and generated source trees are still collected to their own budgets. Incremental units expire individually and are evicted least recently used first; held rustc session locks protect them. In a checkout a build is using, only finished rustc sessions are removed, and units used in the last hour are kept unless they have expired, outgrown half the incremental budget, or the disk is short of `gc.min_free_size`. With `gc.max_total_size` set, incremental state and generated source trees default to a cap of 10% of the total, at least 10 GiB but never above the total; managed targets use what remains after them and the action store, whose share this flag caps.
+- **`--keep-binaries`** — Trim cold intermediates without deleting whole targets or runtime files.
+
+  Skip checkouts in `target.keep` and unmanaged targets. Trim expired intermediates and, when over budget, the least recently used ones first. Recent builds and binaries can leave the target budget unmet. Set `target.keep_binaries = true` to apply this to automatic GC too.
 - **`--json`** — Print a stable machine-readable report.
 - **`--dry-run`** — Show what collection would remove without changing any files.
 

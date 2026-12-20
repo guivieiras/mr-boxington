@@ -741,6 +741,14 @@ An absolute path covers the checkouts under it; a relative one matches wherever 
 
 A target directory mbx does not manage, such as one `CARGO_TARGET_DIR` names, is never removed, and loses no build units or incremental state while an entry matches a checkout that builds into it or the directory itself.
 
+### `target.keep_binaries`
+
+- **Type:** `bool`
+- **Default:** `false`
+- **Set with:** `MBX_TARGET_KEEP_BINARIES`
+
+Keep binaries and runtime files in managed targets during manual, automatic and low-disk collection. Only compiler intermediates and incremental state can be trimmed, even if targets stay over budget.
+
 ### `target.lanes`
 
 - **Type:** `bool`

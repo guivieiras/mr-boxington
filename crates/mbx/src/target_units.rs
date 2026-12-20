@@ -125,6 +125,8 @@ pub(crate) struct Tally {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct UnitOutcome {
     pub removed_units: u64,
+    /// A preview leaves these on disk. The budget pass must not count them twice.
+    pub previewed: HashSet<PathBuf>,
     /// What went, leftovers of an interrupted collection included, with the
     /// keys the caller's measure of the view must forget.
     pub removal: Removal,
@@ -135,6 +137,7 @@ pub(crate) struct UnitOutcome {
 impl UnitOutcome {
     pub(crate) fn add(&mut self, other: Self) {
         self.removed_units += other.removed_units;
+        self.previewed.extend(other.previewed);
         self.removal.add(other.removal);
         for (reason, tally) in other.reasons {
             let total = self.reasons.entry(reason).or_default();
@@ -348,7 +351,21 @@ pub(crate) fn prune_by(
         outcome
             .removal
             .add(remove_abandoned_removals(profile, dry_run, ledger));
-        let doomed = doomed(profile, &rules, &mut versions);
+        let mut doomed = doomed(profile, &rules, &mut versions);
+        // Direct rustc sessions can outlive the Cargo invocation. Keep their
+        // locks until the whole batch is moved out of the profile.
+        let mut sessions = Vec::new();
+        let incremental = profile.join("incremental");
+        doomed.retain(|item| {
+            if item.path.parent() != Some(incremental.as_path()) {
+                return true;
+            }
+            let Ok(Some(locks)) = crate::incremental::unit_locks(&item.path, dry_run) else {
+                return false;
+            };
+            sessions.extend(locks);
+            true
+        });
         if doomed.is_empty() {
             continue;
         }
@@ -361,6 +378,9 @@ pub(crate) fn prune_by(
         }
         if dry_run {
             for doomed in &doomed {
+                if scope.managed {
+                    outcome.previewed.insert(doomed.path.clone());
+                }
                 let removal = remove_tree_counting_with_keys(&doomed.path, ledger, false);
                 reasons.entry(doomed.reason).or_default().bytes += removal.release.logical;
                 outcome.removal.add(removal);
@@ -405,6 +425,128 @@ fn add_reasons(outcome: &mut UnitOutcome, profile: &Path, reasons: BTreeMap<Reas
         let total = outcome.reasons.entry(reason).or_default();
         total.count += tally.count;
         total.bytes += tally.bytes;
+    }
+}
+
+/// A disposable intermediate in a locked profile. Order by actual use across
+/// all profiles and checkouts, breaking ties by path for repeatable previews.
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct Intermediate {
+    used: SystemTime,
+    path: PathBuf,
+    profile: PathBuf,
+    pub view: usize,
+    incremental: bool,
+}
+
+impl Intermediate {
+    pub(crate) fn expired(&self, now: SystemTime, max_age: Option<Duration>) -> bool {
+        max_age.is_some_and(|age| {
+            now.duration_since(self.used).unwrap_or_default()
+                > age.max(SUPERSEDED_GRACE).saturating_add(ACCESS_TIME_SLACK)
+        })
+    }
+
+    pub(crate) fn evict(&self, ledger: &mut Ledger, dry_run: bool) -> Option<Removal> {
+        // The caller holds Cargo's locks. An independent rustc can still
+        // have a session open, so hold its locks through the rename as well.
+        let _sessions = if self.incremental {
+            Some(crate::incremental::unit_locks(&self.path, dry_run).ok()??)
+        } else {
+            None
+        };
+        if dry_run {
+            return Some(remove_tree_counting_with_keys(&self.path, ledger, false));
+        }
+        let _writes = PreserveWrites::new(&self.profile);
+        match remove(&self.profile, std::slice::from_ref(&self.path), ledger) {
+            Ok((removal, _)) => Some(removal),
+            Err(error) => {
+                log::warn!("could not trim {}: {error}", self.path.display());
+                None
+            }
+        }
+    }
+}
+
+/// Accept only ordinary compiler outputs. In particular a build script may
+/// put arbitrary runtime data (including shared libraries) anywhere in out/.
+fn compiler_outputs_only(unit: &Path) -> bool {
+    let out = unit.join("out");
+    if !is_real_directory(&out) || unit.join("run").exists() {
+        return false;
+    }
+    let Ok(outputs) = std::fs::read_dir(out) else {
+        return false;
+    };
+    let mut compiled = false;
+    for entry in outputs {
+        let Ok(entry) = entry else { return false };
+        let Ok(metadata) = entry.metadata() else {
+            return false;
+        };
+        if !metadata.is_file() || executable(&entry.path(), &metadata) {
+            return false;
+        }
+        match entry.path().extension().and_then(|ext| ext.to_str()) {
+            Some("rlib" | "rmeta") => compiled = true,
+            Some("d") => {}
+            _ => return false,
+        }
+    }
+    compiled
+}
+
+/// Fingerprint reads include fresh Cargo hits. For incremental state, rustc
+/// reads files inside a session, so the parent mtime alone misses reuse.
+pub(crate) fn intermediates(
+    view: usize,
+    profiles: &[PathBuf],
+    now: SystemTime,
+    previewed: &HashSet<PathBuf>,
+    candidates: &mut Vec<Intermediate>,
+) {
+    for profile in profiles {
+        let mut consider = |path: PathBuf, used: SystemTime, incremental: bool| {
+            if !previewed.contains(&path)
+                && now.duration_since(used).unwrap_or_default()
+                    > Duration::from_secs(crate::incremental::HOT_FLOOR_SECS)
+                && (incremental || compiler_outputs_only(&path))
+            {
+                candidates.push(Intermediate {
+                    used,
+                    path,
+                    profile: profile.clone(),
+                    view,
+                    incremental,
+                });
+            }
+        };
+        for package in subdirectories(&profile.join("build")) {
+            for unit in subdirectories(&package) {
+                let fingerprint = unit.join("fingerprint");
+                if is_real_directory(&fingerprint) {
+                    consider(unit, last_use(&fingerprint), false);
+                }
+            }
+        }
+        for state in subdirectories(&profile.join("incremental")) {
+            let mut used = last_write_within(&state);
+            let sessions = subdirectories(&state);
+            if sessions.is_empty()
+                || !sessions.iter().all(|session| {
+                    session
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("s-"))
+                })
+            {
+                continue;
+            }
+            for session in sessions {
+                used = used.max(last_use(&session));
+            }
+            consider(state, used, true);
+        }
     }
 }
 

@@ -941,6 +941,133 @@ fn keeps_the_target_directory_of_an_idle_checkout() {
     assert!(managed.join("artifact").exists());
 }
 
+fn cold_output(unit: &Path, name: &str, hours: u64) {
+    let then =
+        filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(hours * 3600));
+    let file = unit.join(name);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"data").unwrap();
+    for path in [&file, file.parent().unwrap(), unit] {
+        crate::filetime_compat::set_file_times(path, then, then).unwrap();
+    }
+}
+
+#[test]
+fn budget_trims_the_coldest_variant_across_profiles_before_retiring_a_view() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "app");
+    let view = place(&config, &workspace, &workspace.join("target"), false).unwrap();
+    if !crate::target_units::access_times_tracked(&view) {
+        return;
+    }
+    let debug = view.join("debug");
+    let release = view.join("release");
+    for profile in [&debug, &release] {
+        std::fs::create_dir_all(profile).unwrap();
+        std::fs::write(profile.join(".cargo-lock"), b"").unwrap();
+    }
+    let cold = release.join("build/app/0123456789abcdef");
+    let reused = debug.join("build/app/fedcba9876543210");
+    for unit in [&cold, &reused] {
+        cold_output(unit, "fingerprint/lib-app", 8 * 24);
+        cold_output(unit, "out/libapp.rlib", 8 * 24);
+    }
+    // A fresh Cargo hit reads the fingerprint without modifying the unit.
+    std::fs::read(reused.join("fingerprint/lib-app")).unwrap();
+    let state = debug.join("incremental/app-0123456789abc");
+    cold_output(&state, "s-old/dep-graph.bin", 3);
+    let size = crate::disk_usage::tree_bytes(&view);
+    for dry_run in [true, false] {
+        let result = collect(&config.target.root, Some(size - 8), None, dry_run).unwrap();
+        assert_eq!(result.removed_units, 1);
+        assert_eq!(result.remaining_bytes, size - 8);
+        assert_eq!(cold.exists(), dry_run);
+        assert!(state.exists() && reused.exists());
+    }
+    let result = collect_by(
+        &config.target.root,
+        Some(0),
+        None,
+        EarlyRemoval {
+            keep_binaries: true,
+            ..Default::default()
+        },
+        &Precedence::default(),
+        RunningPrograms::Spare,
+        false,
+    )
+    .unwrap();
+    assert_eq!(result.removed_units, 1);
+    assert!(!state.exists());
+    assert!(reused.exists());
+}
+
+#[test]
+fn keep_binaries_respects_protection_locks_and_runtime_outputs_even_over_budget() {
+    if !lease_tests::in_own_process(
+        module_path!(),
+        "keep_binaries_respects_protection_locks_and_runtime_outputs_even_over_budget",
+    ) {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let config = test_config(directory.path(), true);
+    let workspace = checkout(directory.path(), "app");
+    let view = place(&config, &workspace, &workspace.join("target"), false).unwrap();
+    if !crate::target_units::access_times_tracked(&view) {
+        return;
+    }
+    let program = ran_program(&view);
+    let profile = view.join("debug");
+    let dependency = profile.join("build/dep/0123456789abcdef");
+    let runtime = profile.join("build/native/fedcba9876543210");
+    for unit in [&dependency, &runtime] {
+        cold_output(unit, "fingerprint/lib-dep", 40 * 24);
+        cold_output(unit, "out/libdep.rlib", 40 * 24);
+    }
+    cold_output(&runtime, "out/libsteam_api.so", 40 * 24);
+    let state = profile.join("incremental/app-0123456789abc");
+    cold_output(&state, "s-old/dep-graph.bin", 40 * 24);
+    cold_output(&state, "s-old.lock", 40 * 24);
+    let sweep = |keep: Vec<PathBuf>| {
+        collect_by(
+            &config.target.root,
+            Some(0),
+            Some(Duration::from_secs(86400)),
+            EarlyRemoval {
+                keep_binaries: true,
+                ..Default::default()
+            },
+            // Exercise low-disk collection too: an open session lock must
+            // protect the state even without the process scan.
+            &Precedence {
+                keep,
+                ..Default::default()
+            },
+            RunningPrograms::Ignore,
+            false,
+        )
+        .unwrap()
+    };
+    assert_eq!(sweep(vec![workspace.clone()]).removed_units, 0);
+    let lease = ViewLease::acquire(&config.target.root, &workspace).unwrap();
+    assert_eq!(sweep(vec![]).removed_units, 0);
+    drop(lease);
+    let locks = cargo_locks(&view).unwrap().unwrap();
+    assert_eq!(sweep(vec![]).removed_units, 0);
+    drop(locks);
+    let session = std::fs::File::open(state.join("s-old.lock")).unwrap();
+    session.try_lock_shared().unwrap();
+    assert_eq!(sweep(vec![]).removed_units, 1);
+    assert!(!dependency.exists());
+    assert!(state.exists());
+    drop(session);
+    assert_eq!(sweep(vec![]).removed_units, 1);
+    assert!(program.exists() && runtime.join("out/libsteam_api.so").exists());
+    assert!(!state.exists());
+}
+
 #[test]
 fn target_budget_collects_oldest_live_view_first() {
     let directory = tempfile::tempdir().unwrap();
@@ -2190,6 +2317,7 @@ fn collection_removes_a_replaced_dependency_version_after_a_successful_build() {
             EarlyRemoval {
                 max_executable_builds: None,
                 outdated_dependencies: true,
+                ..EarlyRemoval::default()
             },
             &Precedence::default(),
             RunningPrograms::Spare,

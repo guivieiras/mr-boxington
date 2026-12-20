@@ -38,7 +38,7 @@ const USE_STAMP_THROTTLE_SECS: u64 = 60;
 /// Under budget pressure, a live checkout keeps the sessions of units used
 /// this recently, unless they have expired, outgrown the backstop, or the
 /// disk is short.
-const HOT_FLOOR_SECS: u64 = 60 * 60;
+pub(crate) const HOT_FLOOR_SECS: u64 = 60 * 60;
 
 const RECORD_FILE: &str = "checkout.json";
 const RECORD_VERSION: u8 = 1;
@@ -1094,7 +1094,7 @@ pub(crate) fn clear_rejection(unit: &Path) {
 
 /// Hold all existing rustc session locks through deletion; a held lock means
 /// the unit is in use. Never wait for a compiler while collecting.
-fn unit_locks(directory: &Path, dry_run: bool) -> Result<Option<Vec<fslock::LockFile>>> {
+pub(crate) fn unit_locks(directory: &Path, dry_run: bool) -> Result<Option<Vec<fslock::LockFile>>> {
     let now = now_secs();
     let mut paths = Vec::new();
     let mut pending = vec![directory.to_path_buf()];

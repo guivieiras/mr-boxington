@@ -56,6 +56,14 @@ pub(super) struct GcArgs {
     /// action store, whose share this flag caps.
     #[usage(long, value_name = "SIZE")]
     pub(super) max_size: Option<ByteSize>,
+    /// Trim cold intermediates without deleting whole targets or runtime files.
+    ///
+    /// Skip checkouts in `target.keep` and unmanaged targets. Trim expired
+    /// intermediates and, when over budget, the least recently used ones first.
+    /// Recent builds and binaries can leave the target budget unmet.
+    /// Set `target.keep_binaries = true` to apply this to automatic GC too.
+    #[usage(long)]
+    pub(super) keep_binaries: bool,
     /// Print a stable machine-readable report.
     #[usage(long)]
     pub(super) json: bool,

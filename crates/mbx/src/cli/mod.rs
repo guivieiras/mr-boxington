@@ -330,22 +330,30 @@ pub fn run() -> Result<ExitCode> {
         Commands::Analyze(args) => analyze::run(&config, args),
         Commands::Setup(args) => setup::run(&args, args.action()?),
         Commands::Gc(args) if args.automatic => {
-            if args.json || args.dry_run || args.max_size.is_some() || args.rustc_version.is_some()
+            if args.json
+                || args.dry_run
+                || args.keep_binaries
+                || args.max_size.is_some()
+                || args.rustc_version.is_some()
             {
                 eyre::bail!("--automatic runs the configured sweep and takes no other option");
             }
             gc::run_automatic(&config, &settings.retention).map(|()| ExitCode::SUCCESS)
         }
-        Commands::Gc(args) => gc::run(
-            &config,
-            args.max_size
-                .map_or(config.gc.max_bytes, |requested| requested.as_u64()),
-            args.dry_run,
-            args.json,
-            args.rustc_version.as_deref(),
-            &settings.retention,
-        )
-        .map(|()| ExitCode::SUCCESS),
+        Commands::Gc(args) => {
+            let mut retention = settings.retention;
+            retention.keep_binaries |= args.keep_binaries;
+            gc::run(
+                &config,
+                args.max_size
+                    .map_or(config.gc.max_bytes, |requested| requested.as_u64()),
+                args.dry_run,
+                args.json,
+                args.rustc_version.as_deref(),
+                &retention,
+            )
+            .map(|()| ExitCode::SUCCESS)
+        }
         Commands::Cache(args) => cache::run(&config, args.command),
         Commands::Clean(args) => clean::run(&config, &args),
         Commands::Adopt(args) => adopt::run(&config, &args),

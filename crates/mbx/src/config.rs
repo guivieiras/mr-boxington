@@ -711,6 +711,11 @@ struct RawTarget {
     /// access times. Needs Cargo 1.100 or later.
     #[usage(env = "MBX_TARGET_PRUNE_OUTDATED_DEPENDENCIES", default = true)]
     prune_outdated_dependencies: bool,
+    /// Keep binaries and runtime files in managed targets during manual,
+    /// automatic and low-disk collection. Only compiler intermediates and
+    /// incremental state can be trimmed, even if targets stay over budget.
+    #[usage(env = "MBX_TARGET_KEEP_BINARIES", default = false)]
+    keep_binaries: bool,
     /// Checkouts whose managed targets are never collected for age or size.
     ///
     /// An absolute path covers the checkouts under it; a relative one matches
@@ -1189,6 +1194,8 @@ pub struct GcSettings {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RetentionSettings {
+    /// Set by target.keep_binaries or gc --keep-binaries, including low-space retries.
+    pub keep_binaries: bool,
     pub target_max_bytes: Option<u64>,
     pub target_max_age: Option<Duration>,
     /// Builds of each executable collection keeps in a managed target;
@@ -1218,6 +1225,7 @@ impl RetentionSettings {
         crate::target::EarlyRemoval {
             max_executable_builds: self.target_max_executable_builds,
             outdated_dependencies: self.target_prune_outdated_dependencies,
+            keep_binaries: self.keep_binaries,
         }
     }
 }
@@ -1393,6 +1401,7 @@ impl Default for RetentionSettings {
             target_max_age: Some(DEFAULT_TARGET_MAX_AGE),
             target_max_executable_builds: Some(DEFAULT_MAX_EXECUTABLE_BUILDS),
             target_prune_outdated_dependencies: true,
+            keep_binaries: false,
             incremental_max_bytes: Some(INCREMENTAL_BUDGET.fallback),
             incremental_max_age: Some(DEFAULT_TARGET_MAX_AGE),
             events_max_age: crate::store::SessionRetention::default().max_age,
@@ -1621,6 +1630,7 @@ impl Config {
             )
             .wrap_err(Invalid("target.max_executable_builds"))?,
             target_prune_outdated_dependencies: raw.target.prune_outdated_dependencies,
+            keep_binaries: raw.target.keep_binaries,
             incremental_max_bytes: incremental_budget.unwrap_or_else(|| {
                 Some(total_budget.map_or_else(
                     || INCREMENTAL_BUDGET.resolve(store_disk),

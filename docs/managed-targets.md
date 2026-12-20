@@ -442,6 +442,40 @@ This changes only the order. Nothing is removed while the store fits its
 budget, and switching back to an earlier lockfile still restores whatever has
 not been evicted.
 
+### Keep binaries while freeing space
+
+When managed targets exceed their budget, mbx first trims cold compiler
+outputs across eligible checkouts, least recently used first. Regular
+collection can still remove whole targets if this does not free enough space.
+To preserve binaries during automatic GC, manual GC and low-disk retries,
+enable the setting once.
+
+```sh
+mbx settings set target.keep_binaries true
+```
+
+For a single sweep, preview the effect and then run it with the flag.
+
+```sh
+mbx gc --keep-binaries --dry-run
+mbx gc --keep-binaries
+```
+
+With either option, target collection only trims Rust library and metadata
+units whose outputs are all compiler intermediates (Cargo 1.100 or later),
+and rustc incremental state. It leaves executable units, build-script outputs,
+shared libraries, and unrecognized outputs in place. It skips unmanaged
+targets, untracked targets, and checkouts matching `target.keep`. Other
+caches follow the usual GC rules.
+
+Over budget, mbx can trim intermediates whose last recorded use was more
+than an hour ago. It checks Cargo fingerprints and incremental session files
+on filesystems that record access times. With `relatime`, a recent read may
+not have updated the timestamp, so a build may need to restore or recompile
+a unit. Under budget, binary-preserving collection only trims intermediates
+older than `target.max_age` (at least one day) plus a day of access-time
+slack. If there is too little eligible data, targets can stay over budget.
+
 ### Unused build units
 
 Within a retained target directory, Cargo leaves previous build units behind

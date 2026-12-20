@@ -1613,13 +1613,15 @@ pub(crate) struct EarlyRemoval {
     pub max_executable_builds: Option<usize>,
     /// Remove units of dependency versions the lockfile no longer lists.
     pub outdated_dependencies: bool,
+    /// Only collect disposable intermediates in managed profiles.
+    pub keep_binaries: bool,
 }
 
 impl From<Option<usize>> for EarlyRemoval {
     fn from(max_executable_builds: Option<usize>) -> Self {
         Self {
             max_executable_builds,
-            outdated_dependencies: false,
+            ..Self::default()
         }
     }
 }
@@ -1738,10 +1740,10 @@ fn collect_with(
         max_age,
         max_executable_builds: early.max_executable_builds,
     };
-    let prunes_units = unit_limits.any() || early.outdated_dependencies;
+    let prunes_units = !early.keep_binaries && (unit_limits.any() || early.outdated_dependencies);
     // Ages come from access times, so without them only the lockfile can say
     // that a unit is unused.
-    let runs_tracked = (max_bytes.is_some() || prunes_units)
+    let runs_tracked = (max_bytes.is_some() || prunes_units || early.keep_binaries)
         && crate::target_units::access_times_tracked(&views_root(root));
     // What a compiler that is gone built goes whether or not the filesystem
     // says when it was last used, and so does incremental state, which is
@@ -1750,7 +1752,7 @@ fn collect_with(
     // Which compilers are installed is asked here and not in a build: it
     // runs each of them once. What this collection sees for itself decides,
     // never the record alone, and a preview records nothing.
-    let compilers = if unit_limits.any() {
+    let compilers = if prunes_units && unit_limits.any() {
         crate::compilers::refresh(root, now, !dry_run)
     } else {
         crate::compilers::Compilers::none()
@@ -1845,18 +1847,26 @@ fn collect_with(
     }
     outcome.credit_views(&leftovers);
     let expired = |updated: u64, standing: Standing| {
-        standing != Standing::Keep
+        !early.keep_binaries
+            && standing != Standing::Keep
             && max_age.is_some_and(|age| now.saturating_sub(updated) > age.as_secs())
     };
     // Before the budget is weighed, so a checkout's unused units go ahead of
     // a whole directory somebody may still be using.
-    if prunes_units
+    let trim = runs_tracked
+        && (early.keep_binaries || max_bytes.is_some_and(|limit| ledger.total() > limit));
+    let mut cold = Vec::new();
+    let mut guards = Vec::new();
+    let clock = UNIX_EPOCH + Duration::from_secs(now);
+    if (prunes_units || trim)
         && entries.iter().any(|entry| {
             entry.4 && !entry.7 && entry.5 != Standing::Keep && !expired(entry.2, entry.5)
         })
     {
-        for (record_path, directory, updated, files, live, standing, built, untracked, written) in
-            &mut entries
+        for (
+            index,
+            (record_path, directory, updated, files, live, standing, built, untracked, written),
+        ) in entries.iter_mut().enumerate()
         {
             // A kept target keeps what it holds: one built for a bisect or a
             // release and left alone is exactly one whose units look unused.
@@ -1892,7 +1902,7 @@ fn collect_with(
             // executing binaries from `deps/`. Hold the view lease for the
             // whole pass too. A command starting meanwhile already waits on
             // Cargo's lock while pruning, so this adds no new wait.
-            let _reservation = if dry_run {
+            let reservation = if dry_run {
                 // A preview must not create lock files. An unreadable lock is
                 // in use, just as it is for a real collection.
                 if view_in_use(directory) {
@@ -1946,13 +1956,20 @@ fn collect_with(
                         .is_none_or(|locks| locks.iter().any(|(locked, _)| locked == profile))
                 })
                 .collect::<Vec<_>>();
+            if dry_run
+                && trim
+                && profiles
+                    .iter()
+                    .any(|profile| lock_in_use(&profile.join(".cargo-lock")))
+            {
+                continue;
+            }
             before_unit_pruning(directory);
             // Read under the locks, so no build is partway through changing
             // which lockfile this target was built with.
             let settled = (UNIX_EPOCH + Duration::from_secs(now))
                 .checked_sub(crate::target_units::SUPERSEDED_GRACE);
-            let locked = early
-                .outdated_dependencies
+            let locked = (prunes_units && early.outdated_dependencies)
                 .then(|| read_view_record(record_path).zip(settled))
                 .flatten()
                 .and_then(|(record, settled)| {
@@ -1962,19 +1979,38 @@ fn collect_with(
                         settled,
                     )
                 });
-            let units = crate::target_units::prune_by(
-                &profiles,
-                unit_limits,
-                &compilers,
-                crate::target_units::Scope {
-                    access_times: runs_tracked,
-                    managed: true,
-                    locked: locked.as_ref(),
-                },
-                UNIX_EPOCH + Duration::from_secs(now),
-                dry_run,
-                &mut ledger,
-            );
+            let units = if prunes_units {
+                crate::target_units::prune_by(
+                    &profiles,
+                    unit_limits,
+                    &compilers,
+                    crate::target_units::Scope {
+                        access_times: runs_tracked,
+                        managed: true,
+                        locked: locked.as_ref(),
+                    },
+                    clock,
+                    dry_run,
+                    &mut ledger,
+                )
+            } else {
+                crate::target_units::UnitOutcome::default()
+            };
+            if trim {
+                let start = cold.len();
+                crate::target_units::intermediates(
+                    index,
+                    &profiles,
+                    clock,
+                    &units.previewed,
+                    &mut cold,
+                );
+                // A fingerprint must not become fresh between ranking and
+                // eviction. Keep only reservations with work to do.
+                if cold.len() > start {
+                    guards.push((reservation, locks));
+                }
+            }
             // Keep the original snapshot: a new profile can appear while
             // pruning, and its Cargo lock was not in the earlier lock scan.
             // Existing-directory mtimes are restored by prune; removed paths
@@ -1987,6 +2023,60 @@ fn collect_with(
             outcome.released_bytes += units.removal.release.physical;
             outcome.deleted_files += units.removal.deleted_files;
         }
+    }
+    // A budget weighs each view by what removing it would free given the
+    // views selected before it, released from a copy of the ledger: a file
+    // two views link frees nothing until both are selected, and then counts
+    // in full.
+    let mut projection = max_bytes.map(|_| ledger.clone());
+    let mut selected = HashSet::new();
+    for (record_path, _, updated, files, live, standing, _, _, _) in &entries {
+        if !early.keep_binaries && (!live || expired(*updated, *standing)) {
+            selected.insert(record_path.clone());
+            if let Some(projection) = &mut projection {
+                projection.release(files);
+            }
+        }
+    }
+    cold.sort_unstable();
+    for candidate in cold {
+        let over_budget = max_bytes
+            .zip(projection.as_ref())
+            .is_some_and(|(limit, projected)| projected.total() > limit);
+        let expired = early.keep_binaries && candidate.expired(clock, max_age);
+        if !over_budget && !expired {
+            break;
+        }
+        let Some(removal) = candidate.evict(&mut ledger, dry_run) else {
+            continue;
+        };
+        entries[candidate.view].3.forget(&removal);
+        outcome.removed_units += 1;
+        outcome.removed_unit_bytes += removal.release.logical;
+        outcome.released_bytes += removal.release.physical;
+        outcome.deleted_files += removal.deleted_files;
+        if let Some(projected) = &mut projection {
+            projected.release(&crate::disk_usage::Measured {
+                unshared: removal.unshared,
+                unknown: removal.unknown,
+                shared: removal.gone,
+            });
+        }
+    }
+    drop(guards);
+    if early.keep_binaries {
+        outcome.remaining_bytes = ledger.total();
+        outcome.remaining_views = total_views;
+        if let Some(limit) = max_bytes
+            && ledger.total() > limit
+        {
+            log::warn!(
+                "keeping binaries leaves managed targets at {}, over the {} budget",
+                bytesize::ByteSize::b(ledger.total()).display().iec(),
+                bytesize::ByteSize::b(limit).display().iec()
+            );
+        }
+        return Ok(outcome);
     }
     // The target directories mbx does not manage lose their unused units
     // too. They are never removed whole and count toward no budget.
@@ -2005,24 +2095,10 @@ fn collect_with(
     outcome.removed_unit_bytes += plain.removal.release.logical;
     outcome.released_bytes += plain.removal.release.physical;
     outcome.deleted_files += plain.removal.deleted_files;
-    // A budget weighs each view by what removing it would free given the
-    // views selected before it, released from a copy of the ledger: a file
-    // two views link frees nothing until both are selected, and then counts
-    // in full.
-    let mut projection = max_bytes.map(|_| ledger.clone());
-    let mut remaining = ledger.total();
-    let mut selected = HashSet::new();
-    for (record_path, _, updated, files, live, standing, _, _, _) in &entries {
-        if !live || expired(*updated, *standing) {
-            selected.insert(record_path.clone());
-            if let Some(projection) = &mut projection {
-                remaining = remaining.saturating_sub(projection.release(files).logical);
-            }
-        }
-    }
     if let (Some(max_bytes), Some(projection)) = (max_bytes, projection.as_mut())
-        && remaining > max_bytes
+        && projection.total() > max_bytes
     {
+        let mut remaining = projection.total();
         entries.sort_by_key(|entry| entry.2);
         let mut candidates: Vec<_> = entries
             .iter()
