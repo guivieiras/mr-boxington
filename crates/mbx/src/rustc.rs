@@ -8,15 +8,17 @@ use crate::materialize::{
 use crate::{incremental, session, util::workspace_root};
 use eyre::{Context, Result, bail};
 use mbx_cache_core::{
-    ActionDiagnostic, ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory,
-    CacheFileNode, CompileMetadata, FileDigestResolution, FileDigestScope, FileIdentity,
-    FileSnapshot, IncrementalState, PinnedFile, RecordedFileDigest, RemoteActionResult,
-    RestoreStats, RustcMetadata, SharedStateMetrics, canonical_json,
+    ActionDiagnostic, ActionPrediction, AgentRequest, AgentResponse, COMPILATION_RECORDED,
+    COMPILATION_UNCONSULTED, CacheDigest, CacheDirectory, CacheFileNode, CompilationRecord,
+    CompileMetadata, FileDigestResolution, FileDigestScope, FileIdentity, FileSnapshot,
+    IncrementalState, PinnedFile, RecordedFileDigest, RemoteActionResult, RestoreStats,
+    RustcMetadata, SharedStateMetrics, canonical_json,
 };
 use mbx_cache_rustc::{
     ActionContext, ActionInput, BypassReason, CompilerIdentity, DiscoveredInputs, LinkerIdentity,
     ParseOptions, PathMapping, RustcAction, RustcDepInfo, RustcInputPrediction, RustcInvocation,
-    RustcOutputs, normalize_input_path, normalize_mapped_path,
+    RustcOutputs, normalize_input_path, normalize_mapped_path, redact_environment,
+    restore_environment,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -293,6 +295,7 @@ fn compile_cached(
                 crate::build_script::CompilationInputs::for_package(
                     Path::new(out_dir),
                     Path::new(&manifest_dir),
+                    crate::build_script::cannot_run_proc_macro(scanned),
                 )
             })
             .transpose()?
@@ -357,12 +360,13 @@ fn compile_cached(
     let verify = session::verify_requested();
     // A shadow compilation compares its result against a cached one, which an
     // incremental artifact would never match, so the two modes are exclusive.
-    let incremental_safe = mbx_incremental_is_safe(&arguments);
+    let fresh_sessions = compiler_builds_sessions_from_scratch(rustc);
+    let incremental_safe = mbx_incremental_is_safe(&arguments, fresh_sessions);
     let learned_requested = session::learned_incremental_requested();
     let eager_requested = session::eager_incremental_requested();
     if !incremental_safe
         && (learned_requested || eager_requested)
-        && let Some(reason) = mbx_incremental_unsafe_reason(&arguments)
+        && let Some(reason) = mbx_incremental_unsafe_reason(&arguments, fresh_sessions)
     {
         let crate_name =
             session::crate_name_argument(&arguments).unwrap_or_else(|| "unknown crate".to_owned());
@@ -386,7 +390,7 @@ fn compile_cached(
         invocation: &invocation,
         working_dir: &working_dir,
         portable: &portable,
-        linker: linker_for(&invocation)?,
+        linker: linker_for(&invocation, rustc)?,
         incremental_state: None,
     };
     // Verification may select a consumer of an unsampled private artifact,
@@ -527,7 +531,7 @@ fn compile_cached(
                 }
             }
             Err(error) => {
-                session::report_shim_warning(&format!("result was not restored: {error:#}"));
+                session::report_restore_failure("result was not restored", &error);
             }
         }
     }
@@ -573,7 +577,7 @@ fn compile_cached(
             }
             Err(error) => {
                 prediction_error = true;
-                session::report_shim_warning(&format!("prediction was not restored: {error:#}"));
+                session::report_restore_failure("prediction was not restored", &error);
             }
         }
     }
@@ -624,9 +628,7 @@ fn compile_cached(
                 ));
             }
             Err(error) => {
-                session::report_shim_warning(&format!(
-                    "a flight prediction was not restored: {error:#}"
-                ));
+                session::report_restore_failure("a flight prediction was not restored", &error);
             }
         }
     }
@@ -706,9 +708,10 @@ fn compile_cached(
                                 "a remote flight prediction was not restored: {error:#}"
                             ));
                         }
-                        Err(error) => session::report_shim_warning(&format!(
-                            "a remote flight prediction was not restored: {error:#}"
-                        )),
+                        Err(error) => session::report_restore_failure(
+                            "a remote flight prediction was not restored",
+                            &error,
+                        ),
                     }
                 }
                 Some(AgentResponse::ActionPromise { .. }) => {}
@@ -733,7 +736,13 @@ fn compile_cached(
     // rather than where the prediction came up empty, because a flight can
     // still turn such a compilation into a real lookup.
     if prediction_missing && !action_lookup_attempted {
-        session::record_unconsulted();
+        // With what kind of compilation this was and which compiler ran it,
+        // so the summary can say when a compiler change is why.
+        let mut requests: Vec<_> = compilation_record(COMPILATION_UNCONSULTED, &compilation)
+            .into_iter()
+            .collect();
+        requests.push(AgentRequest::RecordUnconsulted);
+        let _ = session::request_agent(&requests);
     }
     // Shared incremental state: a unit with no state of its own starts from
     // the state its previous result carried, when that fits this checkout.
@@ -783,7 +792,39 @@ fn compile_cached(
         learned.directory.as_deref(),
         wrapper_argument,
     );
-    let permit = crate::scheduler::pool().and_then(|pool| pool.admit(&demand));
+    // With build servers configured, a library compilation that would have to
+    // wait here, or would leave too little of this machine for work that only
+    // runs here, is offered to them first. Everything else, and everything on
+    // a machine with room, is admitted as it always was.
+    let candidate = (crate::build_server::configured()
+        && !verify
+        && !private_inputs
+        && !learned.engaged()
+        && incremental_flag.is_none()
+        && wrapper_argument.is_none()
+        // A wrapper the project runs this inside has controls (a lock, a
+        // memory limit) that a build server would not honor.
+        && !session::inside_project_wrapper()
+        && unit_kind.as_deref() == Some("lib"))
+    .then(|| build_server_candidate(rustc, &arguments, invocation.crate_name()))
+    .flatten();
+    let mut spilled = candidate
+        .as_ref()
+        .filter(|_| crate::build_server::offers_first())
+        .and_then(crate::build_server::client::Candidate::offer_first);
+    let mut permit = match (crate::scheduler::pool(), &candidate) {
+        (_, Some(_)) if spilled.is_some() => None,
+        (Some(pool), Some(candidate)) => {
+            match pool.admit_or_offload(&demand, &mut |waited| candidate.offer(waited)) {
+                crate::scheduler::Admission::Local(permit) => permit,
+                crate::scheduler::Admission::Spilled(accepted) => {
+                    spilled = Some(accepted);
+                    None
+                }
+            }
+        }
+        (pool, _) => pool.and_then(|pool| pool.admit(&demand)),
+    };
     // Capture these after admission: an edit while this compile waits for
     // capacity happened before rustc ran and belongs to the valid compilation
     // it is about to perform, not to the overlap this snapshot detects.
@@ -833,7 +874,7 @@ fn compile_cached(
     // write fails, so a unit that may need a retry never announces metadata
     // it is about to replace.
     let forwarded = session::forward_compiler_notifications_requested();
-    let deferred = forwarded && retry_out_dir.is_some();
+    let mut deferred = forwarded && retry_out_dir.is_some();
     // An earlier hit may have linked these very paths to the store's objects,
     // which are read-only so that nothing rewrites them in place. rustc would
     // refuse them rather than overwrite them.
@@ -850,27 +891,92 @@ fn compile_cached(
         &profile_arguments(&arguments),
         &working_dir,
     );
-    let eligible =
-        wrapper_argument.is_none() && !invocation.crate_name().starts_with("build_script_");
+    // A compiler under the project's own wrapper stays where that wrapper put
+    // it: supervision would move it into another cgroup, out of any limit the
+    // wrapper set.
+    let eligible = wrapper_argument.is_none()
+        && !session::inside_project_wrapper()
+        && !invocation.crate_name().starts_with("build_script_");
+    // A build server that accepted this compilation runs it now. Whatever
+    // goes wrong there, the compilation runs here instead and the build never
+    // learns of it.
+    let mut remote = None;
+    let mut announced = false;
+    if let Some(accepted) = spilled.take() {
+        let request = crate::build_server::client::Request {
+            working_dir: &working_dir,
+            required_inputs: &required_inputs,
+            outputs: outputs
+                .files
+                .iter()
+                .chain(std::iter::once(&outputs.dep_info))
+                .map(|path| working_dir.join(path))
+                .collect(),
+            dep_info: &outputs.dep_info,
+            forward: forwarded,
+        };
+        match crate::phase_timing::measure("compiler", || {
+            run_compiler_remotely(accepted, &request, &portable.mappings)
+        }) {
+            Ok(ran) => {
+                // Its diagnostics were held back like a deferred local run's,
+                // and are released below in the same way.
+                deferred = forwarded;
+                remote = Some(ran);
+            }
+            Err(failure) => {
+                session::report_shim_debug(&format!(
+                    "{} is compiled here after a build server did not finish it: {:#}",
+                    invocation.crate_name(),
+                    failure.error
+                ));
+                announced = failure.announced;
+                // It takes its turn here, now that this is where it runs.
+                permit = crate::scheduler::pool().and_then(|pool| pool.admit(&demand));
+                if let Some(permit) = &permit {
+                    permit.mark_held(&mut command);
+                }
+            }
+        }
+    }
+    let ran_remotely = remote.is_some();
+    let local_run = crate::scheduler::CompilerRun::start();
     let cpu_before = crate::scheduler::child_cpu_time();
-    let output = crate::phase_timing::measure("compiler", || {
-        run_compiler_with(
-            &mut command,
-            forwarded,
-            deferred,
-            eligible,
-            &portable.mappings,
-        )
-    })
-    .wrap_err("failed to execute rustc")?;
+    let (output, remote_cpu_ns) = match remote {
+        Some((output, cpu_ns)) => (output, Some(cpu_ns)),
+        None => {
+            // Cargo may already have heard of this unit's metadata from the
+            // server's attempt, and treats hearing it twice as an error. Then
+            // nothing is forwarded live, and everything but the announcements
+            // is released below like a deferred run's.
+            let live = forwarded && !announced;
+            if announced {
+                deferred = true;
+            }
+            let output = crate::phase_timing::measure("compiler", || {
+                run_compiler_with(
+                    &mut command,
+                    live,
+                    live && deferred,
+                    eligible,
+                    &portable.mappings,
+                )
+            })
+            .wrap_err("failed to execute rustc")?;
+            (output, None)
+        }
+    };
+    let local_run = local_run.finish();
     // This process reaped rustc, and rustc reaped its linker, so the growth of
-    // the children's total is the compiler process tree's.
-    let compiler_cpu_ns =
+    // the children's total is the compiler process tree's. A build server
+    // reports the same for the compiler it ran.
+    let compiler_cpu_ns = remote_cpu_ns.unwrap_or_else(|| {
         cpu_before
             .zip(crate::scheduler::child_cpu_time())
             .map_or(0, |(before, after)| {
                 u64::try_from(after.saturating_sub(before).as_nanos()).unwrap_or(u64::MAX)
-            });
+            })
+    });
     let retry_out_dir = retry_out_dir.filter(|_| shared_out_dir_write_failed(&output));
     if deferred && retry_out_dir.is_none() {
         // No retry: release the diagnostics held back, so that from here on
@@ -895,9 +1001,12 @@ fn compile_cached(
         if let Some(permit) = &permit {
             permit.mark_held(&mut retry);
         }
+        let retry_run = crate::scheduler::CompilerRun::start();
         let retried = crate::phase_timing::measure("compiler", || {
             run_compiler(&mut retry, false, eligible, &[])
         });
+        let retry_run = retry_run.finish();
+        let own_permit = permit.is_some();
         drop(permit);
         let final_output = match &retried {
             Ok(result) if result.status.success() || result.status.code().is_none() => result,
@@ -906,6 +1015,25 @@ fn compile_cached(
             _ => &output,
         };
         crate::scheduler::record_compiler_memory(&demand, &final_output.status);
+        // Only the retry's own run is timed; the attempt it replaced failed.
+        // It ran Cargo's arguments without mbx's incremental flag, so its
+        // cores belong to that compile mode, not the one admitted.
+        if let Ok(retried) = &retried {
+            let (retry_demand, _) = compiler_demand(
+                invocation.crate_name(),
+                invocation.links_natively(),
+                rustc,
+                cargo_arguments,
+                None,
+                wrapper_argument,
+            );
+            crate::scheduler::record_compiler_cpu(
+                &retry_demand,
+                &retried.status,
+                retry_run,
+                own_permit,
+            );
+        }
         session::record_compiler_invocation_with_metadata(
             "bypass",
             Some(invocation.crate_name()),
@@ -950,13 +1078,19 @@ fn compile_cached(
         if learned_enabled && final_output.status.success() {
             save_dep_info(&compilation, &outputs);
         }
-        session::check_low_disk_after_compile();
+        session::check_disk_after_compile();
         return Ok(exit_code(final_output.status));
     }
     // Released before the outputs are read back and published: hashing and
     // storing cost I/O, not the CPU and memory the permit stands for.
+    let own_permit = permit.is_some();
     drop(permit);
-    crate::scheduler::record_compiler_memory(&demand, &output.status);
+    // What ran elsewhere used no memory or cores here, and the server keeps
+    // its own record; this process's children were only the connection.
+    if !ran_remotely {
+        crate::scheduler::record_compiler_memory(&demand, &output.status);
+        crate::scheduler::record_compiler_cpu(&demand, &output.status, local_run, own_permit);
+    }
     let timing = CompileTiming {
         cpu_ns: compiler_cpu_ns,
         crate_name: invocation.crate_name().to_string(),
@@ -1215,7 +1349,10 @@ fn compile_cached(
                                 .filter(|_| {
                                     carry_state && session::incremental_state_packing_requested()
                                 })
-                                .map(StateToAttach::Unit)
+                                .map(|directory| StateToAttach::Unit {
+                                    directory,
+                                    environment: &discovered.environment,
+                                })
                         };
                         let (mappings, kind) = (&portable.mappings, unit_kind.as_deref());
                         let (action, packed) =
@@ -1263,7 +1400,7 @@ fn compile_cached(
     if !compiler_input_invalid && let Some(objects) = objects.take() {
         objects.remove_superseded(&output.status);
     }
-    session::check_low_disk_after_compile();
+    session::check_disk_after_compile();
     session::record_compiler_invocation_with_metadata(
         recorded_outcome,
         Some(&timing.crate_name),
@@ -1420,6 +1557,66 @@ fn run_compiler(
 /// [`run_compiler`] that, when `defer` is set, forwards only artifact
 /// notifications live and holds every other line for the caller to replay with
 /// [`replay_unforwarded`] once it knows no retry follows.
+/// A compilation that may be offered to a build server, when this process
+/// can describe its compiler to one.
+fn build_server_candidate(
+    rustc: &OsStr,
+    arguments: &[OsString],
+    crate_name: &str,
+) -> Option<crate::build_server::client::Candidate> {
+    let cache_dir = crate::scheduler::pool()?.dir.parent()?;
+    crate::build_server::client::Candidate::new(
+        rustc,
+        || {
+            let identity = compiler_identity(rustc).ok()?;
+            // A codegen backend or driver of this machine's own is not
+            // something a server's toolchain can be checked for.
+            if identity.driver.is_some() || identity.rustc_version.contains("mbx-codegen-backend:")
+            {
+                return None;
+            }
+            Some((identity.rustc_version.clone(), identity.host.clone()))
+        },
+        crate_name,
+        arguments,
+        cache_dir,
+    )
+}
+
+/// Run a compilation on the build server that accepted it.
+///
+/// Its output is treated like a local compiler's whose diagnostics are held
+/// back: artifact notifications reach Cargo as they arrive, when notifications
+/// are forwarded at all, and the rest is returned for the caller to release.
+fn run_compiler_remotely(
+    accepted: crate::build_server::client::Accepted,
+    request: &crate::build_server::client::Request<'_>,
+    mappings: &[PathMapping],
+) -> std::result::Result<(Output, u64), crate::build_server::client::Failure> {
+    let forward = request.forward;
+    let completed = accepted.run(request, &mut |source| {
+        if forward {
+            forward_stream_deferring(source, std::io::stderr(), mappings, true)
+        } else {
+            let mut raw = Vec::new();
+            source.read_to_end(&mut raw)?;
+            Ok(OutputPaths::new(mappings).denormalize(&raw))
+        }
+    })?;
+    #[cfg(unix)]
+    let status = std::os::unix::process::ExitStatusExt::from_raw(0);
+    #[cfg(windows)]
+    let status = std::os::windows::process::ExitStatusExt::from_raw(0);
+    Ok((
+        Output {
+            status,
+            stdout: OutputPaths::new(mappings).denormalize(&completed.stdout),
+            stderr: completed.stderr,
+        },
+        completed.cpu_ns,
+    ))
+}
+
 fn run_compiler_with(
     command: &mut Command,
     forward: bool,
@@ -1473,6 +1670,7 @@ fn run_compiler_deferring(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    crate::scheduler::note_compiler_spawned();
     if let Some(action) = &mut action {
         action.started();
     }
@@ -1487,6 +1685,7 @@ fn run_compiler_deferring(
     });
     let stderr = forward_stream_deferring(stderr, stderr_sink, mappings, defer);
     let status = child.wait()?;
+    crate::scheduler::note_compiler_exited();
     let stdout = stdout
         .join()
         .map_err(|_| std::io::Error::other("the compiler's stdout reader panicked"))??;
@@ -1775,10 +1974,14 @@ fn compile_execution_only_build_script(
         &profile_arguments(arguments),
         working_dir,
     );
+    let run = crate::scheduler::CompilerRun::start();
     let output = run_compiler(&mut command, forwarded, false, &portable.mappings)
         .wrap_err("failed to execute rustc")?;
+    let run = run.finish();
+    let own_permit = permit.is_some();
     drop(permit);
     crate::scheduler::record_compiler_memory(&demand, &output.status);
+    crate::scheduler::record_compiler_cpu(&demand, &output.status, run, own_permit);
     session::record_compiler_invocation_with_metadata(
         "bypass",
         Some(invocation.crate_name()),
@@ -1803,7 +2006,7 @@ fn compile_execution_only_build_script(
             if !forwarded {
                 let _ = replay_bytes(&[], &output.stderr);
             }
-            session::check_low_disk_after_compile();
+            session::check_disk_after_compile();
             return Ok(ExitCode::FAILURE);
         }
         session::report_shim_warning(&format!(
@@ -1831,7 +2034,7 @@ fn compile_execution_only_build_script(
                     invocation,
                     working_dir,
                     portable,
-                    linker: linker_for(invocation)?,
+                    linker: linker_for(invocation, rustc)?,
                     incremental_state: None,
                 };
                 Ok(
@@ -1871,7 +2074,7 @@ fn compile_execution_only_build_script(
             ));
         }
     }
-    session::check_low_disk_after_compile();
+    session::check_disk_after_compile();
     if !forwarded {
         let _ = replay_output(&output);
     }
@@ -2247,15 +2450,54 @@ fn private_incremental_flag(directory: &Path) -> OsString {
 /// Whether mbx may add incremental state to this rustc invocation.
 ///
 /// rustc runs local ThinLTO above opt-level 0 when LTO is unset and there are
-/// multiple codegen units. rustc rewrites files of the previous, finished
-/// incremental session in place, so a build interrupted partway can leave
-/// state whose rlibs do not link. This includes opt-level 1.
+/// multiple codegen units. Before rustc 1.100 it rewrote files of the previous,
+/// finished incremental session in place, so a build interrupted partway could
+/// leave state whose rlibs do not link. This includes opt-level 1.
 /// `-C lto=n|no|off|false` and `codegen-units=1` avoid this mode.
+/// `fresh_sessions` says the compiler builds each session directory from
+/// scratch (see [`release_builds_sessions_from_scratch`]), which removes the
+/// restriction at opt-level 1, the level of a development profile. Higher
+/// levels keep it.
 ///
 /// Linker-plugin LTO is refused too: rustc then writes LLVM bitcode for the
 /// linker to optimize, a mode never tested with private state.
-fn mbx_incremental_is_safe(arguments: &[OsString]) -> bool {
-    mbx_incremental_unsafe_reason(arguments).is_none()
+fn mbx_incremental_is_safe(arguments: &[OsString], fresh_sessions: bool) -> bool {
+    mbx_incremental_unsafe_reason(arguments, fresh_sessions).is_none()
+}
+
+/// Whether this compiler builds every incremental session directory from
+/// scratch, reading the previous one and never writing to it. An unknown
+/// compiler is assumed not to.
+fn compiler_builds_sessions_from_scratch(rustc: &OsStr) -> bool {
+    compiler_identity(rustc)
+        .is_ok_and(|identity| release_builds_sessions_from_scratch(&identity.rustc_version))
+}
+
+/// Whether a `rustc X.Y.Z[-channel] (...)` version line names a compiler with
+/// rust-lang/rust#159287, which shipped in 1.100.0. A nightly of the 1.100
+/// cycle may predate it, so only 1.100 stable or beta and anything newer
+/// than 1.100 count.
+fn release_builds_sessions_from_scratch(rustc_version: &str) -> bool {
+    let Some(release) = rustc_version
+        .strip_prefix("rustc ")
+        .and_then(|rest| rest.split_whitespace().next())
+    else {
+        return false;
+    };
+    let (numbers, channel) = release.split_once('-').unwrap_or((release, ""));
+    let parts = numbers
+        .split('.')
+        .map(str::parse::<u64>)
+        .collect::<Vec<_>>();
+    let [Ok(major), Ok(minor), Ok(_patch)] = parts.as_slice() else {
+        return false;
+    };
+    let (major, minor) = (*major, *minor);
+    match (major, minor) {
+        (1, 100) => channel.is_empty() || channel.starts_with("beta"),
+        (1, minor) => minor > 100,
+        (major, _) => major > 1,
+    }
 }
 
 /// Whether a `-C` switch's value leaves it off, as rustc reads a boolean.
@@ -2263,7 +2505,10 @@ fn is_off_switch(value: &str) -> bool {
     matches!(value, "n" | "no" | "off" | "false")
 }
 
-fn mbx_incremental_unsafe_reason(arguments: &[OsString]) -> Option<&'static str> {
+fn mbx_incremental_unsafe_reason(
+    arguments: &[OsString],
+    fresh_sessions: bool,
+) -> Option<&'static str> {
     // Cargo uses response files for long compiler commands. Read the same
     // effective code-generation options as the invocation parser and rustc.
     let arguments = profile_arguments(arguments);
@@ -2316,7 +2561,10 @@ fn mbx_incremental_unsafe_reason(arguments: &[OsString]) -> Option<&'static str>
     }
     let optimized = opt_level.as_deref().is_some_and(|level| level != "0");
     let multiple_codegen_units = codegen_units.as_deref() != Some("1");
-    (optimized && lto.is_none() && multiple_codegen_units)
+    // Only opt-level 1 is lifted: a higher level is a release-like build, which
+    // keeps its results shared rather than private.
+    let lifted = fresh_sessions && opt_level.as_deref() == Some("1");
+    (!lifted && optimized && lto.is_none() && multiple_codegen_units)
         .then_some("optimized compile with local ThinLTO")
 }
 
@@ -2381,19 +2629,21 @@ pub(crate) enum Bypass {
 /// and metadata, so another profile, target, or feature set gets its own
 /// directory.
 fn bypassed_library_incremental_is_enabled(
+    fresh_sessions: bool,
     arguments: &[OsString],
     learned_requested: bool,
     verify: bool,
 ) -> bool {
-    learned_requested && !verify && mbx_incremental_is_safe(arguments)
+    learned_requested && !verify && mbx_incremental_is_safe(arguments, fresh_sessions)
 }
 
 #[cfg(test)]
 pub(crate) fn bypassed_library_incremental_flag(
+    rustc: &OsStr,
     arguments: &[OsString],
     bypass: Bypass,
 ) -> Option<OsString> {
-    bypassed_library_incremental(arguments, bypass).map(|(flag, _)| flag)
+    bypassed_library_incremental(rustc, arguments, bypass).map(|(flag, _)| flag)
 }
 
 /// Whether a bypassed unit is one private incremental state is kept for:
@@ -2412,10 +2662,12 @@ fn bypassed_unit_keeps_incremental_state(arguments: &[OsString], bypass: Bypass)
 /// state, and where that state came from for the compilation's event row.
 /// The state either already existed in this checkout or starts empty.
 pub(crate) fn bypassed_library_incremental(
+    rustc: &OsStr,
     arguments: &[OsString],
     bypass: Bypass,
 ) -> Option<(OsString, Option<IncrementalState>)> {
     if !bypassed_library_incremental_is_enabled(
+        compiler_builds_sessions_from_scratch(rustc),
         arguments,
         session::learned_incremental_requested(),
         session::verify_requested(),
@@ -3378,11 +3630,11 @@ fn restore_prediction_payload(
             // manifest already inherits it, but this run's build receipt must
             // say that the restored action was actually used.
             record_prediction_value(
+                compilation,
                 invocation_digest.clone(),
                 action,
                 grouped_prediction_payload(&input_prediction, invocation)
                     .unwrap_or_else(|| payload.to_string()),
-                invocation.crate_name(),
             );
             Ok(Some(cached))
         }
@@ -3517,6 +3769,9 @@ fn action_diagnostic(action: &RustcAction, source: &str) -> Result<ActionDiagnos
             );
         }
     }
+    // Says how values are written, so it follows from them and is not a change
+    // of its own to report.
+    descriptor.remove("environment_encoding");
     if let Some(serde_json::Value::Object(environment)) = descriptor.remove("environment") {
         for (name, value) in environment {
             components.insert(
@@ -3819,17 +4074,40 @@ fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsStri
     // Direct object paths use rustc's output spelling while archive paths are
     // canonicalized by ld64. Give both the same spelling so one prefix covers
     // them. This still writes through Cargo's target symlink to the same files.
-    let native_output = arguments.iter().enumerate().any(|(index, argument)| {
-        argument == "--test"
-            || matches!(
-                argument.to_str(),
-                Some("--crate-type=bin" | "--crate-type=proc-macro")
-            )
-            || (argument == "--crate-type"
-                && arguments
-                    .get(index + 1)
-                    .is_some_and(|value| matches!(value.to_str(), Some("bin" | "proc-macro"))))
+    // No crate type at all is rustc's default `bin`, as for `harness = false`.
+    let names_crate_type = arguments.iter().any(|argument| {
+        argument == "--crate-type"
+            || argument
+                .to_str()
+                .is_some_and(|argument| argument.starts_with("--crate-type="))
     });
+    // A metadata-only check of such a unit links nothing, so it keeps its spelling.
+    // rustc combines repeated `--emit` flags; with none it emits `link`.
+    let mut emit_kinds = Vec::new();
+    for (index, argument) in arguments.iter().enumerate() {
+        let kinds = if argument == "--emit" {
+            arguments.get(index + 1).and_then(|kinds| kinds.to_str())
+        } else {
+            argument.to_str().and_then(|a| a.strip_prefix("--emit="))
+        };
+        emit_kinds.extend(kinds.into_iter().flat_map(|kinds| kinds.split(',')));
+    }
+    let emits_link = emit_kinds.is_empty()
+        || emit_kinds
+            .iter()
+            .any(|emit| emit.split('=').next() == Some("link"));
+    let native_output = (!names_crate_type && emits_link)
+        || arguments.iter().enumerate().any(|(index, argument)| {
+            argument == "--test"
+                || matches!(
+                    argument.to_str(),
+                    Some("--crate-type=bin" | "--crate-type=proc-macro")
+                )
+                || (argument == "--crate-type"
+                    && arguments
+                        .get(index + 1)
+                        .is_some_and(|value| matches!(value.to_str(), Some("bin" | "proc-macro"))))
+        });
     if native_output && let Ok(output) = std::fs::canonicalize(&out_dir) {
         for index in 0..extended.len() {
             if extended[index] == "--out-dir" {
@@ -3850,11 +4128,16 @@ fn with_oso_prefix(arguments: &[OsString], cache_links: bool) -> Cow<'_, [OsStri
     Cow::Owned(extended)
 }
 
-fn linker_for(invocation: &RustcInvocation) -> Result<Option<LinkerIdentity>> {
+fn linker_for(invocation: &RustcInvocation, rustc: &OsStr) -> Result<Option<LinkerIdentity>> {
     if !invocation.links_natively() {
         return Ok(None);
     }
-    match crate::linker::identity_for(invocation.linker_override(), invocation.fuse_ld()) {
+    match crate::linker::identity_for(
+        invocation.linker_override(),
+        invocation.fuse_ld(),
+        rustc,
+        invocation.sysroot(),
+    ) {
         Ok(identity) => Ok(Some(identity)),
         Err(error) => Err(BypassReason::UnportableNativeLink(format!(
             "the linker could not be identified: {error:#}"
@@ -3892,10 +4175,10 @@ fn record_prediction(
             flight.leave(&payload);
         }
         record_prediction_value(
+            compilation,
             invocation_digest.clone(),
             action.clone(),
             payload.clone(),
-            invocation.crate_name(),
         );
         if let Some(claim) = remote_claim {
             let prediction = ActionPrediction {
@@ -4032,12 +4315,7 @@ fn refresh_prediction(
         prediction.compiler_cpu_ns = timing.cpu_ns;
         prediction.crate_name.clone_from(&timing.crate_name);
         let payload = String::from_utf8(canonical_json(&prediction)?)?;
-        record_prediction_value(
-            invocation_digest,
-            action.clone(),
-            payload,
-            compilation.invocation.crate_name(),
-        );
+        record_prediction_value(compilation, invocation_digest, action.clone(), payload);
         Result::<()>::Ok(())
     })();
     if let Err(error) = recorded {
@@ -4080,11 +4358,12 @@ fn decode_prediction_timing(
 }
 
 fn record_prediction_value(
+    compilation: &Compilation<'_>,
     invocation: CacheDigest,
     action: CacheDigest,
     payload: String,
-    crate_name: &str,
 ) {
+    let crate_name = compilation.invocation.crate_name();
     let result = (|| {
         let task = prediction_task(&invocation);
         let responses = session::request_agent(&[AgentRequest::RecordActionPrediction {
@@ -4097,7 +4376,14 @@ fn record_prediction_value(
             },
         }])?;
         match responses.into_iter().next() {
-            Some(AgentResponse::ActionPredictionRecorded) => Ok(()),
+            Some(AgentResponse::ActionPredictionRecorded) => {
+                // Only once the agent took the prediction: a compiler record
+                // says a prediction of this kind was recorded with it.
+                if let Some(record) = compilation_record(COMPILATION_RECORDED, compilation) {
+                    let _ = session::request_agent(&[record]);
+                }
+                Ok(())
+            }
             Some(AgentResponse::Error { message }) => bail!(message),
             _ => bail!("cache agent returned an unexpected prediction response"),
         }
@@ -4118,7 +4404,7 @@ fn warn_prediction_not_recorded(crate_name: &str, error: &eyre::Report) {
 
 /// Select the session run, or a bounded persistent-manifest shard when this
 /// shim was installed directly in Cargo configuration.
-fn prediction_task(invocation: &CacheDigest) -> String {
+pub(crate) fn prediction_task(invocation: &CacheDigest) -> String {
     std::env::var(session::BUILD_ENV).unwrap_or_else(|_| {
         // A global manifest would eventually hit the prediction count limit.
         // Sharding by the invocation digest keeps related reads and writes
@@ -4126,6 +4412,105 @@ fn prediction_task(invocation: &CacheDigest) -> String {
         let shard = invocation.hash.get(..2).unwrap_or(&invocation.hash);
         CacheDigest::blake3(format!("standalone-predictions-v1\0{shard}").as_bytes()).hash
     })
+}
+
+/// Report a compilation's kind and compiler under the reserved debug `target`.
+///
+/// Only within a build session: that is what owns a summary, and the task its
+/// predictions belong to is the session's.
+fn compilation_record(target: &str, compilation: &Compilation<'_>) -> Option<AgentRequest> {
+    let identity = compiler_identity(compilation.rustc).ok()?;
+    let kind = compilation_kind(
+        compilation.arguments,
+        compilation.invocation,
+        identity.driver.as_deref(),
+    );
+    debug_record(target, kind, &identity)
+}
+
+/// [`compilation_record`] for a build-script run, from the environment Cargo
+/// runs the script in.
+///
+/// A run is found by the action of the binary it runs, which the compiler
+/// built, so a compiler change leaves these predictions unusable too. The kind
+/// is the target and profile the script is told about.
+pub(crate) fn build_script_run_record(target: &str) -> Option<AgentRequest> {
+    let identity = compiler_identity(&std::env::var_os("RUSTC")?).ok()?;
+    let setting = |name| std::env::var(name).unwrap_or_default();
+    let kind = format!(
+        "build-script-run;{};{};{}",
+        setting("TARGET"),
+        setting("OPT_LEVEL"),
+        setting("DEBUG"),
+    );
+    debug_record(target, kind, &identity)
+}
+
+fn debug_record(target: &str, kind: String, identity: &CompilerIdentity) -> Option<AgentRequest> {
+    let record = CompilationRecord {
+        task: std::env::var(session::BUILD_ENV).ok()?,
+        kind,
+        compiler: compiler_label(&identity.rustc_version).to_string(),
+    };
+    Some(AgentRequest::RecordDebug {
+        target: target.into(),
+        message: serde_json::to_string(&record).ok()?,
+    })
+}
+
+/// What a compilation is, apart from the crate and the compiler: the driver,
+/// the kind of unit, what it emits, and the profile's build settings.
+///
+/// This is what separates a toolchain change from a command a workspace has
+/// not run before. A Clippy run after `cargo test` compiles check units that
+/// were never recorded, and a release build after a dev build compiles units
+/// in a profile that was never recorded; neither is a compiler change. Crate
+/// names, features, and paths are left out. Every crate the workspace compiles
+/// shares a few kinds, and a summary only needs to know that its kind was
+/// recorded before.
+fn compilation_kind(
+    arguments: &[OsString],
+    invocation: &RustcInvocation,
+    driver: Option<&str>,
+) -> String {
+    let driver = driver
+        .and_then(|driver| driver.split_whitespace().next())
+        .unwrap_or("rustc");
+    // Cargo moves a long command line into an `@argfile`, unit kind and
+    // outputs with it.
+    let arguments = &profile_arguments(arguments);
+    let unit = compiler_unit_kind(arguments, invocation.crate_name());
+    let mut emit = BTreeSet::new();
+    for (index, argument) in arguments.iter().enumerate() {
+        let value = argument
+            .to_str()
+            .and_then(|argument| argument.strip_prefix("--emit="))
+            .or_else(|| {
+                (argument == "--emit")
+                    .then(|| arguments.get(index + 1).and_then(|value| value.to_str()))
+                    .flatten()
+            });
+        if let Some(value) = value {
+            // `--emit=link=path` names where an output goes, not what it is.
+            emit.extend(
+                value
+                    .split(',')
+                    .map(|kind| kind.split('=').next().unwrap_or(kind)),
+            );
+        }
+    }
+    format!(
+        "{driver};{};{};{}",
+        unit.as_deref().unwrap_or("other"),
+        emit.into_iter().collect::<Vec<_>>().join(","),
+        invocation.prefetch_group(),
+    )
+}
+
+/// The first line of `rustc -vV`, which names the release and its commit:
+/// `rustc 1.95.0 (59807616e 2026-04-28)`.
+fn compiler_label(rustc_version: &str) -> &str {
+    rustc_version.split("; ").next().unwrap_or(rustc_version)
 }
 
 fn verify_environment(environment: &BTreeMap<String, Option<String>>) -> Result<()> {
@@ -4241,12 +4626,16 @@ fn restore_result(
     for (index, ((node, destination), source)) in files.into_iter().zip(&blobs[2..]).enumerate() {
         // The dep-info was stored in placeholder form, so it is written out
         // rather than cloned: what belongs on disk is this checkout's spelling
-        // of it, and that is what the verification below must compare against.
+        // of it, with this compilation's environment values, and that is what
+        // the verification below must compare against.
         if destination == outputs.dep_info {
-            let bytes = denormalize_output_text(
-                &read_verified_blob(source, &node.digest, "dep-info")?,
-                mappings,
-            );
+            let bytes = restore_environment(
+                &denormalize_output_text(
+                    &read_verified_blob(source, &node.digest, "dep-info")?,
+                    mappings,
+                ),
+                &discovered.environment,
+            )?;
             let digest = CacheDigest::blake3(&bytes);
             cached_outputs.push(CachedOutput {
                 path: destination.clone(),
@@ -4291,6 +4680,9 @@ fn restore_result(
         // touching it here preserves the same ordering as a real compilation.
         if restore_outputs
             && output_already_in_place(&node, &destination, session::file_digest_cache())
+            // One linked into another target directory too is replaced
+            // instead, so the new time stays in this one.
+            && crate::materialize::may_restamp(&destination, source)
         {
             mark_output_restored(&destination)?;
             restore.reused_output_files = restore.reused_output_files.saturating_add(1);
@@ -5328,9 +5720,10 @@ fn publish_result<'a>(
         }
         // The dep-info is stored in its placeholder form, so the checkout that
         // restores it gets rules naming its own target directory rather than
-        // the one that published them.
+        // the one that published them, and so no environment value is stored.
         let digest = if path == &outputs.dep_info {
-            let normalized = normalize_output_text(&std::fs::read(path)?, mappings);
+            let normalized =
+                normalize_output_text(&redact_environment(&std::fs::read(path)?), mappings);
             let staged = staged_bytes(staging.path(), "dep-info", &normalized)?;
             blobs.push(staged.clone());
             staged.0
@@ -5388,7 +5781,10 @@ fn publish_result<'a>(
     let mut directories = Vec::new();
     let mut attached = None;
     if let Some(state) = state {
-        match attach_state(staging.path(), state, &mut blobs) {
+        // Every file the result uploads as rustc wrote it. The dep-info is
+        // left out: its values were removed.
+        let shown = outputs.files.iter().chain(&objects);
+        match attach_state(staging.path(), state, shown, &mut blobs) {
             Ok(Some(state)) => {
                 directories.push(state.node.clone());
                 attached = Some(state);
@@ -5570,8 +5966,12 @@ struct PackedState {
 /// What a result carries in its incremental state directory.
 #[derive(Clone, Copy)]
 enum StateToAttach<'a> {
-    /// The state of the unit at this path, packed.
-    Unit(&'a Path),
+    /// The state of the unit at this path, packed, unless it holds a value
+    /// of the environment the compilation read that its outputs do not.
+    Unit {
+        directory: &'a Path,
+        environment: &'a BTreeMap<String, Option<String>>,
+    },
     /// Only the record of this checkout, naming no packed state.
     RecordOnly,
 }
@@ -5601,16 +6001,21 @@ fn state_workspace_root() -> Result<PathBuf> {
 /// directory's blobs to `blobs`.
 ///
 /// The packed session is returned apart: no tree names it, so it is stored
-/// on its own. `None` when the unit holds no finished session to pack.
-fn attach_state(
+/// on its own. `None` when the unit holds no finished session to pack, or one
+/// that shows an environment value none of `outputs` does.
+fn attach_state<'o>(
     staging: &Path,
     state: StateToAttach<'_>,
+    outputs: impl IntoIterator<Item = &'o PathBuf>,
     blobs: &mut Vec<(CacheDigest, PathBuf)>,
 ) -> Result<Option<AttachedState>> {
     let started = Instant::now();
     let workspace_root = state_workspace_root()?;
-    let unit = match state {
-        StateToAttach::Unit(unit) => unit,
+    let (unit, environment) = match state {
+        StateToAttach::Unit {
+            directory,
+            environment,
+        } => (directory, environment),
         StateToAttach::RecordOnly => {
             let (directory, record) = state_directory(
                 staging,
@@ -5632,6 +6037,13 @@ fn attach_state(
         return Ok(None);
     }
     drop(file);
+    let shown = outputs.into_iter().map(PathBuf::as_path);
+    if let Some(name) = incremental::exposure::unshown_variable(&archive, shown, environment)? {
+        session::report_shim_debug(&format!(
+            "incremental state was not stored: it holds the value of {name}, which the outputs do not"
+        ));
+        return Ok(None);
+    }
     let archive_digest = CacheDigest::blake3_file(&archive)?;
     let (directory, record) = state_directory(
         staging,

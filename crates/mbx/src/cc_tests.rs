@@ -292,6 +292,7 @@ fn a_portable_compilation_remaps_its_paths_and_refuses_an_output_that_kept_one()
     let directory = tempfile::tempdir().unwrap();
     let out_dir = "/checkout/target/debug/build/widget-1234/out";
     let portable = Portable {
+        msvc: false,
         arguments: vec![OsString::from(format!(
             "-fdebug-prefix-map={out_dir}=${{target}}/debug/build/widget-1234/out"
         ))],
@@ -329,11 +330,250 @@ fn a_portable_compilation_remaps_its_paths_and_refuses_an_output_that_kept_one()
     // With nothing remapped there is nothing to promise, and every output
     // passes -- which is what a build with OUT_DIR sharing off looks like.
     let inert = Portable {
+        msvc: false,
         arguments: Vec::new(),
         values: Vec::new(),
     };
     assert!(inert.retained(&dirty, &[]).is_clean());
     assert!(matches!(inert.applied_to(&arguments), Cow::Borrowed(_)));
+}
+
+/// `cl.exe` ignores `/pathmap` unless it is also deterministic, so the two
+/// travel together and an inert compilation gets neither.
+#[test]
+fn a_remapped_msvc_compilation_is_also_deterministic() {
+    let portable = Portable {
+        msvc: true,
+        arguments: vec![OsString::from("/pathmap:C:\\w\\target\\out=${target}\\out")],
+        values: vec!["C:\\w\\target\\out".to_string()],
+    };
+    let arguments = vec![OsString::from("/c"), OsString::from("a.c")];
+    let applied = portable.applied_to(&arguments);
+    assert_eq!(
+        &applied[3..],
+        [
+            OsString::from("/experimental:deterministic"),
+            OsString::from("/wd5048")
+        ]
+    );
+    let inert = Portable {
+        msvc: true,
+        arguments: Vec::new(),
+        values: Vec::new(),
+    };
+    assert!(matches!(inert.applied_to(&arguments), Cow::Borrowed(_)));
+}
+
+/// A caller that chose how C5048 is treated keeps that choice, so a compile
+/// that expands a timestamp macro still fails when the caller said it should.
+#[test]
+fn a_caller_policy_for_the_timestamp_warning_is_kept() {
+    let portable = Portable {
+        msvc: true,
+        arguments: vec![OsString::from("/pathmap:C:\\w\\out=${target}")],
+        values: Vec::new(),
+    };
+    for policy in ["/we5048", "/w15048", "/wd5048", "/wo5048", "-WE5048"] {
+        let arguments = vec![
+            OsString::from("/experimental:deterministic"),
+            OsString::from(policy),
+            OsString::from("/c"),
+        ];
+        let applied = portable.applied_to(&arguments);
+        assert_eq!(applied.len(), 4, "{policy}: {applied:?}");
+    }
+    let arguments = vec![OsString::from("/c")];
+    assert_eq!(portable.applied_to(&arguments).len(), 4);
+}
+
+/// Cargo can hand a build script an OUT_DIR that mixes both separators, which
+/// a `/pathmap` source side must not.
+#[cfg(windows)]
+#[test]
+fn the_msvc_out_dir_map_is_spelled_with_backslashes_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let mappings = [PathMapping::new(directory.path(), "workspace")];
+    let mixed = format!("{}/out", directory.path().to_str().unwrap());
+    let portable = Portable::from_values(&mappings, CcCompilerFamily::Msvc, [mixed.clone()]);
+    let flag = portable.arguments[0].to_string_lossy().into_owned();
+    let source = flag
+        .strip_prefix("/pathmap:")
+        .and_then(|rest| rest.split_once('=').map(|(from, _)| from))
+        .unwrap();
+    assert!(!source.contains('/'), "{flag}");
+    assert!(portable.values.contains(&mixed), "{:?}", portable.values);
+}
+
+fn map_flags(portable: &Portable) -> Vec<String> {
+    portable
+        .arguments
+        .iter()
+        .map(|flag| flag.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// `cl.exe` applies the first matching `/pathmap`, so the root goes last.
+#[cfg(windows)]
+#[test]
+fn msvc_maps_the_shared_workspace_root_after_out_dir() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap().to_owned();
+    let out = directory.path().join("out").to_str().unwrap().to_owned();
+    let mappings = [PathMapping::new(directory.path(), "workspace")];
+    let values = ordered_with_workspace_root(
+        CcCompilerFamily::Msvc,
+        vec![root.clone()],
+        vec![out.clone()],
+    );
+    assert_eq!(values, [out.clone(), root.clone()]);
+    let portable = Portable::from_values(&mappings, CcCompilerFamily::Msvc, values);
+    let flags = map_flags(&portable);
+    assert_eq!(flags.len(), 2, "{flags:?}");
+    assert!(
+        flags[0].starts_with(&format!("/pathmap:{out}=")),
+        "{flags:?}"
+    );
+    assert!(
+        flags[1].starts_with(&format!("/pathmap:{root}=")),
+        "{flags:?}"
+    );
+}
+
+/// GCC and Clang apply the last matching map, so the root goes first.
+#[test]
+fn gcc_and_clang_map_the_shared_workspace_root_before_more_specific_directories() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap().to_owned();
+    let out = directory.path().join("out").to_str().unwrap().to_owned();
+    let mappings = [PathMapping::new(directory.path(), "workspace")];
+    for family in [CcCompilerFamily::Gcc, CcCompilerFamily::Clang] {
+        let values = ordered_with_workspace_root(family, vec![root.clone()], vec![out.clone()]);
+        assert_eq!(values, [root.clone(), out.clone()]);
+        let flags = map_flags(&Portable::from_values(&mappings, family, values));
+        assert_eq!(flags.len(), 2, "{flags:?}");
+        let root_flag = format!("-fdebug-prefix-map={root}=");
+        let out_flag = format!("-fdebug-prefix-map={out}=");
+        assert!(flags[0].starts_with(&root_flag), "{flags:?}");
+        assert!(flags[1].starts_with(&out_flag), "{flags:?}");
+    }
+}
+
+/// With the root mapped, an object names `${workspace}/target/...`, never the
+/// literal target root, and it is still the target's object.
+#[test]
+fn an_object_under_a_nested_target_stays_bound_to_it_when_the_root_is_mapped() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap().to_owned();
+    let target = directory.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    let mappings = [
+        PathMapping::new(directory.path(), "workspace"),
+        PathMapping::new(&target, "target"),
+    ];
+    let portable = Portable::from_values(&mappings, CcCompilerFamily::Gcc, [root]);
+    let object = directory.path().join("generated.o");
+    std::fs::write(&object, b"\0${workspace}/target/gen/generated.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::from(["target".to_owned()]))
+    );
+    std::fs::write(&object, b"\0${workspace}/src/lib.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::new())
+    );
+}
+
+/// A prefix map is textual: `/repo` also rewrites `/repo-target`, which is
+/// still the target's object.
+#[test]
+fn a_sibling_target_sharing_the_root_text_stays_bound_when_the_root_is_mapped() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repo");
+    let target = directory.path().join("repo-target");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let mappings = [
+        PathMapping::new(&root, "workspace"),
+        PathMapping::new(&target, "target"),
+    ];
+    let portable = Portable::from_values(
+        &mappings,
+        CcCompilerFamily::Gcc,
+        [root.to_str().unwrap().to_owned()],
+    );
+    let object = directory.path().join("generated.o");
+    std::fs::write(&object, b"\0${workspace}-target/gen.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::from(["target".to_owned()]))
+    );
+}
+
+/// On Unix a backslash is an ordinary character of a directory name.
+#[cfg(unix)]
+#[test]
+fn a_target_with_a_backslash_in_its_name_stays_bound_when_the_root_is_mapped() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repo");
+    let target = root.join("tar\\get");
+    std::fs::create_dir_all(&target).unwrap();
+    let mappings = [
+        PathMapping::new(&root, "workspace"),
+        PathMapping::new(&target, "target"),
+    ];
+    let portable = Portable::from_values(
+        &mappings,
+        CcCompilerFamily::Gcc,
+        [root.to_str().unwrap().to_owned()],
+    );
+    let object = directory.path().join("generated.o");
+    std::fs::write(&object, b"\0${workspace}/tar\\get/gen.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::from(["target".to_owned()]))
+    );
+}
+
+/// The root the compiler was given can be a link to the directory the
+/// mappings name, as `/var` is to `/private/var`; the binding still holds.
+#[cfg(unix)]
+#[test]
+fn a_nested_target_stays_bound_when_the_root_is_given_through_a_link() {
+    let directory = tempfile::tempdir().unwrap();
+    let real = directory.path().join("real");
+    let target = real.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let link = directory.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mappings = [
+        PathMapping::new(&real, "workspace"),
+        PathMapping::new(&target, "target"),
+    ];
+    let portable = Portable::from_values(
+        &mappings,
+        CcCompilerFamily::Gcc,
+        [link.to_str().unwrap().to_owned()],
+    );
+    let object = directory.path().join("generated.o");
+    std::fs::write(&object, b"\0${workspace}/target/gen/generated.c\0").unwrap();
+    assert_eq!(
+        portable.retained(&object, &mappings),
+        Retained::Roots(BTreeSet::from(["target".to_owned()]))
+    );
+}
+
+/// Without `share_workspace_root` there is no root to add.
+#[test]
+fn no_workspace_root_leaves_the_order_alone() {
+    let values = vec!["/a".to_owned(), "/b".to_owned()];
+    {
+        let family = CcCompilerFamily::Gcc;
+        assert_eq!(
+            ordered_with_workspace_root(family, Vec::new(), values.clone()),
+            values
+        );
+    }
 }
 
 /// PWD and OUT_DIR can repeat the working directory without changing the key.
@@ -410,6 +650,7 @@ fn output_scan_covers_roots_without_debug_remaps() {
     let object = directory.path().join("object.o");
     std::fs::write(&object, target.join("generated.c").to_str().unwrap()).unwrap();
     let portable = Portable {
+        msvc: false,
         arguments: Vec::new(),
         values: Vec::new(),
     };
@@ -437,6 +678,7 @@ fn output_scan_reports_the_roots_an_object_names() {
         PathMapping::new(&cargo_home, "cargo_home"),
     ];
     let portable = Portable {
+        msvc: false,
         arguments: Vec::new(),
         values: Vec::new(),
     };
@@ -474,6 +716,7 @@ fn output_scan_reports_the_roots_an_object_names() {
     let elsewhere = root.join("elsewhere");
     std::fs::write(&object, elsewhere.join("a.c").to_str().unwrap()).unwrap();
     let unmapped = Portable {
+        msvc: false,
         arguments: Vec::new(),
         values: vec![elsewhere.to_str().unwrap().to_owned()],
     };
@@ -494,6 +737,7 @@ fn output_scan_reports_every_root_that_shares_a_spelling() {
     let object = root.join("object.o");
     std::fs::write(&object, workspace.join("src/a.c").to_str().unwrap()).unwrap();
     let portable = Portable {
+        msvc: false,
         arguments: Vec::new(),
         values: Vec::new(),
     };
@@ -529,6 +773,7 @@ fn output_scan_ties_an_aliased_directory_to_its_root() {
     let object = root.join("object.o");
     std::fs::write(&object, alias.join("generated.c").to_str().unwrap()).unwrap();
     let portable = Portable {
+        msvc: false,
         arguments: Vec::new(),
         values: vec![alias.to_str().unwrap().to_owned()],
     };
@@ -684,6 +929,7 @@ fn output_scan_matches_plain_windows_drive_and_unc_paths() {
         (r"\\?\UNC\server\share\source", r"\\server\share\source"),
     ] {
         let portable = Portable {
+            msvc: false,
             arguments: Vec::new(),
             values: vec![root.into()],
         };
@@ -711,6 +957,7 @@ fn output_scan_matches_logical_macos_mapping_roots() {
         let object = directory.path().join("object.o");
         std::fs::write(&object, logical.join("generated.c").to_str().unwrap()).unwrap();
         let portable = Portable {
+            msvc: false,
             arguments: Vec::new(),
             values: Vec::new(),
         };

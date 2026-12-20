@@ -44,9 +44,15 @@ mod dep_info;
 
 const NIX_STORE_ROOT: &str = "/nix/store";
 
-pub use dep_info::{DepInfoCommand, DiscoveredInputs, RustcDepInfo};
+pub use dep_info::{
+    DepInfoCommand, DiscoveredInputs, RustcDepInfo, redact_environment, restore_environment,
+};
 
 /// Schema version embedded in canonical rustc action descriptors.
+///
+/// Digesting environment values did not move this number. The descriptor kept
+/// its shape, the keys differ anyway, and a cache server refuses uploads of a
+/// schema newer than the one it knows.
 pub const ACTION_SCHEMA_VERSION: u8 = 1;
 /// Version of the rustc argument and input model used to construct keys.
 ///
@@ -436,6 +442,11 @@ enum Argument {
     /// directory as an `LC_RPATH` load command and never searches it while
     /// linking. The text is therefore the whole input and is keyed as written.
     Rpath(String),
+    /// A `-C link-arg` that is the absolute path of a compiled Windows
+    /// resource (`rc.exe` output) handed to an MSVC link. The path normalizes
+    /// like every other path in the key and the file's content is a required
+    /// input, the way an `--extern` artifact is.
+    LinkResource(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -591,11 +602,24 @@ impl RustcInvocation {
     /// Linker selected with `-C linker`, if the invocation overrides rustc's
     /// platform default.
     pub fn linker_override(&self) -> Option<&Path> {
-        self.arguments.iter().find_map(|argument| {
-            let Argument::Plain(value) = argument else {
-                return None;
-            };
-            value.strip_prefix("--codegen=linker=").map(Path::new)
+        // The last one wins, as in rustc.
+        self.arguments
+            .iter()
+            .filter_map(|argument| {
+                let Argument::Plain(value) = argument else {
+                    return None;
+                };
+                value.strip_prefix("--codegen=linker=").map(Path::new)
+            })
+            .next_back()
+    }
+
+    /// Explicit `--sysroot`, read from the parsed arguments so one given in a
+    /// response file is seen too.
+    pub fn sysroot(&self) -> Option<&Path> {
+        self.arguments.iter().find_map(|argument| match argument {
+            Argument::Path { flag, path } if flag == "--sysroot" => Some(path.as_path()),
+            _ => None,
         })
     }
 
@@ -610,9 +634,44 @@ impl RustcInvocation {
         })
     }
 
+    /// Whether this invocation links an executable with `link.exe` and an
+    /// `/EXPORT:` option, which leaves `NAME.lib` and `NAME.exp` next to the
+    /// program.
+    fn exports_from_msvc_executable(&self) -> bool {
+        cfg!(target_env = "msvc")
+            && self.link_output == LinkOutput::NativeExecutable
+            && linker_writes_msvc_exports(&self.arguments)
+            && self.arguments.iter().any(|argument| {
+                let Argument::Plain(value) = argument else {
+                    return false;
+                };
+                let Some(option) = value.strip_prefix("--codegen=") else {
+                    return false;
+                };
+                match option.split_once('=') {
+                    Some(("link-arg", value)) => msvc_export_reads_no_file(value),
+                    Some(("link-args", value)) => value
+                        .split_ascii_whitespace()
+                        .any(msvc_export_reads_no_file),
+                    _ => false,
+                }
+            })
+    }
+
     fn emits_windows_pdb(&self) -> bool {
         if !cfg!(windows) || !self.links_natively() {
             return false;
+        }
+        // rustc's MSVC linker always passes `/DEBUG`, whatever `-C debuginfo`
+        // says, so every such link writes a PDB beside the program. `/DEBUG:NONE`
+        // would say otherwise, but it is not a modeled link argument and the
+        // invocation bypasses before it gets here.
+        let msvc_target = match self.target.as_deref() {
+            Some(target) => target.contains("msvc"),
+            None => cfg!(target_env = "msvc"),
+        };
+        if msvc_target {
+            return true;
         }
         let mut enabled = false;
         for argument in &self.arguments {
@@ -893,6 +952,13 @@ impl RustcInvocation {
             }
             if emit.kind == "link" && self.emits_windows_pdb() {
                 files.insert(path.with_extension("pdb"));
+            }
+            if emit.kind == "link" && self.exports_from_msvc_executable() {
+                // `/EXPORT:` makes link.exe write an import library and an
+                // export file beside the program. Cargo reads neither for a
+                // binary, but a restore leaves the directory as a link does.
+                files.insert(path.with_extension("lib"));
+                files.insert(path.with_extension("exp"));
             }
             files.insert(path);
         }
@@ -1409,7 +1475,18 @@ struct ActionDescriptor {
     adapter_version: u8,
     compiler: CompilerDescriptor,
     arguments: Vec<String>,
+    /// The variables the compilation reads, each with the digest of its value
+    /// or `null` when unset. Never the values: this descriptor is stored as a
+    /// blob, in a shared cache too, and `env!` may read a token.
     environment: BTreeMap<String, Option<String>>,
+    /// How the values in `environment` are written, present when any is set.
+    ///
+    /// Releases that wrote values as they were never wrote this field, so no
+    /// value of theirs spells a key that one of these also has. Without it, a
+    /// variable holding the text of another value's digest would share that
+    /// value's key, and either release would restore the other's result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    environment_encoding: Option<&'static str>,
     inputs: Vec<InputDescriptor>,
     /// Omitted entirely unless the invocation links natively, so every key
     /// written before this field existed still serializes to the same bytes.
@@ -1817,6 +1894,15 @@ impl<'a> Parser<'a> {
                     self.parsed.push(Argument::Plain(format!("-Z{option}")));
                     return Ok(());
                 }
+                // Cargo passes this when `CARGO_TERM_HYPERLINKS` or
+                // `term.hyperlinks` is on. It only changes how diagnostics
+                // are rendered, but stable rustc rejects it, so it stays in
+                // the key: an invocation rustc would refuse must not share
+                // an entry with one it accepts.
+                "terminal-urls=yes" | "terminal-urls=no" | "terminal-urls=auto" => {
+                    self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                    return Ok(());
+                }
                 "threads" | "threads=" => {
                     return Err(BypassReason::MissingValue("-Zthreads".into()));
                 }
@@ -1854,6 +1940,21 @@ impl<'a> Parser<'a> {
             // These change what rustc encodes into the rmeta: the MIR of
             // every item, or the optimized MIR. Keep the exact spelling in
             // the key; reject values rustc would not accept.
+            // Selects the trait solver. The exact spelling stays in the key,
+            // so `no` (the default solver, which a workspace sets to opt out
+            // of a global `-Znext-solver` in its config) never shares an
+            // entry with `globally`.
+            if let Some(mode) = option.strip_prefix("next-solver") {
+                if matches!(mode, "" | "=no" | "=coherence" | "=globally") {
+                    self.parsed.push(Argument::Plain(format!("-Z{option}")));
+                    return Ok(());
+                }
+                return Err(if mode == "=" {
+                    BypassReason::MissingValue("-Znext-solver".into())
+                } else {
+                    BypassReason::UnknownFlag(format!("-Z{option}"))
+                });
+            }
             if option == "always-encode-mir" {
                 self.parsed.push(Argument::Plain(format!("-Z{option}")));
                 return Ok(());
@@ -2289,7 +2390,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn classify(&self) -> Result<LinkOutput, BypassReason> {
+    fn classify(&mut self) -> Result<LinkOutput, BypassReason> {
         // A compilation that emits no `link` produces exactly what an rlib's
         // metadata emit does -- dep-info and `lib<name>.rmeta` -- whatever it
         // calls its crate type. `cargo check` and clippy compile every binary
@@ -2369,6 +2470,16 @@ impl<'a> Parser<'a> {
         // grammar. Where nothing links there is nothing to tell apart: an rlib
         // or an rmeta is produced without a linker invocation, so the option is
         // inert and the key carries its text like any other codegen option.
+        if cfg!(target_env = "msvc")
+            && matches!(
+                link_output,
+                LinkOutput::NativeExecutable
+                    | LinkOutput::NativeProcMacro
+                    | LinkOutput::NativeSharedLibrary
+            )
+        {
+            self.model_link_resources();
+        }
         if link_output != LinkOutput::Library
             && let Some(option) = self.first_link_argument(link_output)
         {
@@ -2491,6 +2602,36 @@ impl<'a> Parser<'a> {
 }
 
 impl Parser<'_> {
+    /// Model each `-C link-arg` that names a compiled Windows resource.
+    ///
+    /// A build script that embeds an icon or a version block (`winresource`,
+    /// `embed-resource`) runs `rc.exe` into `OUT_DIR` and prints the result as
+    /// a link argument. The text names a file the key would never hash, but
+    /// here the file is known: an absolute path to data the linker only copies
+    /// into `.rsrc`. It is keyed by content like an `--extern` artifact, and
+    /// its path normalizes, so a second checkout finds the same action.
+    ///
+    /// Only a resource qualifies, recognized by the empty entry `rc.exe`
+    /// starts every one with. An object or an archive can carry `/DEFAULTLIB:`
+    /// directives that pull in libraries the key does not see, so those, like
+    /// every other path, stay unmodeled and the link bypasses.
+    fn model_link_resources(&mut self) {
+        for index in 0..self.parsed.len() {
+            let Argument::Plain(value) = &self.parsed[index] else {
+                continue;
+            };
+            let Some(path) = value.strip_prefix("--codegen=link-arg=") else {
+                continue;
+            };
+            let path = PathBuf::from(path);
+            if !path.is_absolute() || !is_compiled_resource(&path) {
+                continue;
+            }
+            self.required_inputs.push(path.clone());
+            self.parsed[index] = Argument::LinkResource(path);
+        }
+    }
+
     /// The first `-C link-arg` or `-C link-args` option in the invocation,
     /// rendered as it appears in the action key.
     fn first_link_argument(&self, link_output: LinkOutput) -> Option<&str> {
@@ -2504,7 +2645,13 @@ impl Parser<'_> {
                 && !(name == "link-arg"
                     && (elf_keyword_is_modeled(link_output, value)
                         || linker_thread_count_is_modeled(link_output, value)))
-                && !msvc_options_are_modeled(link_output, name, value))
+                && !msvc_options_are_modeled(
+                    link_output,
+                    name,
+                    value,
+                    link_output == LinkOutput::NativeExecutable
+                        && linker_writes_msvc_exports(&self.parsed),
+                ))
             .then_some(option)
         })
     }
@@ -2555,7 +2702,7 @@ impl Parser<'_> {
             // metadata alone, and reading that as a link would send it looking
             // for a linker identity and refusing flags no linker ever saw.
             && self.emits.iter().any(|emit| emit.kind == "link")
-            && ((self.test && self.crate_types.is_empty())
+            && (self.crate_types.is_empty()
                 || matches!(self.crate_types.as_slice(), [kind] if matches!(kind.as_str(), "bin" | "proc-macro"))
                 || (cfg!(target_os = "linux")
                     && matches!(self.crate_types.as_slice(), [kind] if kind == "cdylib")))
@@ -2782,10 +2929,20 @@ fn linker_thread_count_is_modeled(link_output: LinkOutput, value: &str) -> bool 
 /// compiled against it misses too.
 ///
 /// Only spellings whose grammar is closed are listed: a number after
-/// `/STACK:`, and `/Brepro`, which makes the link reproducible. Anything else
-/// (`/DEF:`, `/MANIFESTINPUT:`, `/LIBPATH:`, a bare file name) can name a file
-/// the key never hashes, so it still bypasses.
-fn msvc_options_are_modeled(link_output: LinkOutput, name: &str, value: &str) -> bool {
+/// `/STACK:`, `/Brepro`, which makes the link reproducible, and, where
+/// `exports_are_modeled`, a symbol named by `/EXPORT:`. Anything else (`/DEF:`,
+/// `/MANIFESTINPUT:`, `/LIBPATH:`, a bare file name) can name a file the key
+/// never hashes, so it still bypasses.
+fn msvc_options_are_modeled(
+    link_output: LinkOutput,
+    name: &str,
+    value: &str,
+    exports_are_modeled: bool,
+) -> bool {
+    let reads_no_file = |option: &str| {
+        msvc_option_reads_no_file(option)
+            || (exports_are_modeled && msvc_export_reads_no_file(option))
+    };
     cfg!(target_env = "msvc")
         && matches!(
             link_output,
@@ -2794,15 +2951,132 @@ fn msvc_options_are_modeled(link_output: LinkOutput, name: &str, value: &str) ->
                 | LinkOutput::NativeSharedLibrary
         )
         && match name {
-            "link-arg" => msvc_option_reads_no_file(value),
+            "link-arg" => reads_no_file(value),
             // The plural spelling is a whitespace-separated list, each entry
             // of which has to qualify.
             "link-args" => {
                 let mut options = value.split_ascii_whitespace().peekable();
-                options.peek().is_some() && options.all(msvc_option_reads_no_file)
+                options.peek().is_some() && options.all(reads_no_file)
             }
             _ => false,
         }
+}
+
+/// The 32 bytes every `.res` file starts with: an empty resource entry with a
+/// 32-byte header and numeric type and name zero. `rc.exe` writes it first, and
+/// `link.exe` uses it to tell a resource from an object.
+const EMPTY_RESOURCE_ENTRY: [u8; 32] = [
+    0, 0, 0, 0, 0x20, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+];
+
+/// The largest compiled resource that is modeled. Icons and version blocks are
+/// kilobytes; a bound keeps the whole-file read the key builder does from
+/// allocating without limit for a file a build script made huge.
+const MAX_RESOURCE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Whether `path` is a compiled Windows resource: a regular file named `.res`,
+/// or `.lib` as `embed-resource` names it, that starts with the empty entry.
+fn is_compiled_resource(path: &Path) -> bool {
+    use std::io::Read;
+
+    let named_like_one = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("res") || extension.eq_ignore_ascii_case("lib")
+        });
+    if !named_like_one {
+        return false;
+    }
+    // Only a regular file is ever opened: a named pipe or an unresponsive
+    // network path must not stall classification.
+    if !std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_RESOURCE_BYTES)
+    {
+        return false;
+    }
+    let mut header = [0u8; 32];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && header == EMPTY_RESOURCE_ENTRY
+}
+
+/// Whether the linker for these arguments is Microsoft's `link.exe`, which
+/// writes `NAME.lib` and `NAME.exp` beside a program that exports symbols.
+///
+/// `lld-link` writes the import library and no export file, so an export is
+/// modeled for `link.exe` alone: that is the linker the side outputs were
+/// observed from. A `-C linker` other than `link` or `link.exe` keeps
+/// bypassing. Every explicit `linker-flavor` is declined before outputs are
+/// asked for; the check here only keeps this function true by itself.
+fn linker_writes_msvc_exports(arguments: &[Argument]) -> bool {
+    let codegen = |prefix: &str| {
+        arguments
+            .iter()
+            .filter_map(|argument| match argument {
+                Argument::Plain(value) => value.strip_prefix(prefix),
+                _ => None,
+            })
+            .next_back()
+    };
+    codegen("--codegen=linker-flavor=").is_none_or(|flavor| flavor == "msvc")
+        && codegen("--codegen=linker=").is_none_or(|linker| {
+            Path::new(linker)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case("link") || name.eq_ignore_ascii_case("link.exe")
+                })
+        })
+}
+
+/// `/EXPORT:entryname[=internalname][,@ordinal[,NONAME]][,DATA|PRIVATE]`.
+///
+/// Windows drivers pick the discrete GPU when an executable exports
+/// `NvOptimusEnablement` and `AmdPowerXpressRequestHighPerformance` as `DATA`,
+/// which build scripts request with `cargo:rustc-link-arg-bin`.
+///
+/// The names are symbols, so a name may not contain a path separator, a drive
+/// colon, a quote, or whitespace, and the closed list of attributes cannot
+/// carry one either. Like the options above it is keyed as text.
+fn msvc_export_reads_no_file(option: &str) -> bool {
+    let Some(option) = option.strip_prefix(['/', '-']) else {
+        return false;
+    };
+    let Some((name, export)) = option.split_once(':') else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("export") {
+        return false;
+    }
+    // Decorated C++ names use `?`, `@`, and `$`; a forwarder is
+    // `name=module.function`.
+    let is_symbol = |symbol: &str| {
+        !symbol.is_empty()
+            && symbol.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'?' | b'@' | b'$' | b'.')
+            })
+    };
+    let mut parts = export.split(',');
+    let Some(entry) = parts.next() else {
+        return false;
+    };
+    let (entry, internal) = entry
+        .split_once('=')
+        .map_or((entry, None), |(entry, internal)| (entry, Some(internal)));
+    if !is_symbol(entry) || internal.is_some_and(|internal| !is_symbol(internal)) {
+        return false;
+    }
+    parts.all(|attribute| {
+        attribute.eq_ignore_ascii_case("noname")
+            || attribute.eq_ignore_ascii_case("data")
+            || attribute.eq_ignore_ascii_case("private")
+            || attribute.strip_prefix('@').is_some_and(|ordinal| {
+                !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit())
+            })
+    })
 }
 
 /// One MSVC linker option from the closed list in [`msvc_options_are_modeled`].
@@ -2914,6 +3188,7 @@ impl<'a> ActionBuilder<'a> {
         if let Some(missing) = required.iter().find(|path| !inputs.contains_key(*path)) {
             return Err(BypassReason::MissingRequiredInput(missing.clone()));
         }
+        self.check_link_resources_are_the_hashed_files(&inputs)?;
         let inputs = inputs
             .into_iter()
             .map(|(path, digest)| InputDescriptor { path, digest })
@@ -2931,6 +3206,10 @@ impl<'a> ActionBuilder<'a> {
             adapter_version: ADAPTER_VERSION,
             compiler: invocation.compiler,
             arguments: invocation.arguments,
+            environment_encoding: environment
+                .values()
+                .any(Option::is_some)
+                .then_some("blake3"),
             environment,
             inputs,
             linker: self.linker.clone(),
@@ -2971,6 +3250,70 @@ impl<'a> ActionBuilder<'a> {
             arguments,
             required_inputs,
         })
+    }
+
+    /// A resource link argument was judged to be a resource when it was
+    /// parsed, and the key hashes whatever the file holds when the inputs are
+    /// snapshotted. Between the two it could be replaced by an archive whose
+    /// `/DEFAULTLIB:` directives name libraries the key never sees. So the
+    /// file is read again here, and the action is refused unless it still
+    /// starts like a resource and hashes to the digest the key holds.
+    ///
+    /// The two failures differ. Content that is not what was hashed changed
+    /// under the compiler, so it is reported as a changed input and the caller
+    /// discards the result as it does for any input modified while the
+    /// compiler ran. A file that cannot be read, or that hashes as recorded but
+    /// does not start like a resource, proves no change: the result is valid
+    /// and only keeps out of the cache.
+    fn check_link_resources_are_the_hashed_files(
+        &self,
+        inputs: &BTreeMap<String, CacheDigest>,
+    ) -> Result<(), BypassReason> {
+        for argument in &self.invocation.arguments {
+            let Argument::LinkResource(path) = argument else {
+                continue;
+            };
+            let unmodeled = || BypassReason::UnmodeledLinkArgument(path.display().to_string());
+            let keyed = inputs
+                .get(&self.normalize_input_path(path)?)
+                .ok_or_else(|| BypassReason::MissingRequiredInput(path.display().to_string()))?;
+            // One open handle serves the type check, the size bound, the
+            // digest and the header, so they all describe the same bytes, and
+            // at most the bound plus one byte is ever read. A file past the
+            // bound is not the one the parse accepted, but it is no proof of a
+            // change under the compiler either: the result stays out of the
+            // cache and is kept.
+            let location = self.context.working_dir.join(path);
+            // Look at the path before opening it, as the parse did, so a
+            // special file is never opened. The handle's own check below
+            // still decides what is read.
+            if !std::fs::metadata(&location).is_ok_and(|metadata| metadata.is_file()) {
+                return Err(unmodeled());
+            }
+            let file = std::fs::File::open(&location).map_err(|_| unmodeled())?;
+            if !file
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_RESOURCE_BYTES)
+            {
+                return Err(unmodeled());
+            }
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, MAX_RESOURCE_BYTES + 1),
+                &mut bytes,
+            )
+            .map_err(|_| unmodeled())?;
+            if bytes.len() as u64 > MAX_RESOURCE_BYTES {
+                return Err(unmodeled());
+            }
+            if CacheDigest::blake3(&bytes) != *keyed {
+                return Err(BypassReason::InputChanged(path.clone()));
+            }
+            if !bytes.starts_with(&EMPTY_RESOURCE_ENTRY) {
+                return Err(unmodeled());
+            }
+        }
+        Ok(())
     }
 
     fn validate_mappings(&self) -> Result<(), BypassReason> {
@@ -3051,15 +3394,20 @@ impl<'a> ActionBuilder<'a> {
             Argument::FuseLd(selection) => Ok(format!("--codegen=link-arg=-fuse-ld={selection}")),
             // Keyed as written: the directory is only recorded in the output.
             Argument::Rpath(directory) => Ok(format!("--codegen=link-arg=-Wl,-rpath,{directory}")),
+            Argument::LinkResource(path) => Ok(format!(
+                "--codegen=link-arg={}",
+                self.normalize_file_path(path)?
+            )),
         }
     }
 
-    /// Environment values enter the key verbatim, because rustc may embed one
+    /// Every environment value enters the key, because rustc may embed one
     /// through `env!`: unlike a path used to locate an input, changing the value
-    /// changes the artifact.
+    /// changes the artifact. The key holds its digest.
     ///
-    /// A name in `portable_environment` is the exception the caller has earned.
-    /// Its value normalizes like any other path, so two checkouts agree on it.
+    /// A value is digested as written. A name in `portable_environment` is the
+    /// exception the caller has earned: its value first normalizes like any
+    /// other path, so two checkouts agree on it.
     fn environment_descriptor(&self) -> Result<BTreeMap<String, Option<String>>, BypassReason> {
         self.context
             .environment
@@ -3071,6 +3419,7 @@ impl<'a> ActionBuilder<'a> {
                     }
                     value => value.clone(),
                 };
+                let value = value.map(|value| CacheDigest::blake3(value.as_bytes()).hash);
                 Ok((name.clone(), value))
             })
             .collect()

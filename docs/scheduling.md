@@ -57,9 +57,22 @@ limit instead, because sibling cgroups under that parent share it. Each
 container also has its own CPU and memory ceilings, described below.
 Reserving CPUs does not reduce the memory budget.
 
-A request must fit both budgets. CPU charges follow the compiler's thread
-count, or a test's learned core use. Memory charges use predicted bytes from
-past measurements. A compile predicted to use 24 GiB on one core therefore
+A request must fit both budgets. CPU charges follow the cores a compiler or
+test binary was measured keeping busy: CPU time over wall time, rounded to the
+nearest core. An unmeasured compile is charged one core. rustc compiles a
+crate's codegen units on as many threads as its build's jobserver allows, and
+every concurrent build has a jobserver of its own, so a large crate can keep
+several cores busy. A compile mode measured that way is charged for them the
+next time it compiles; the charge rises to a higher reading at once and falls
+by one core per lower one, so a cold compile's width survives the light
+incremental ones between them. Only the compiler's own run is measured, not a
+build server's attempt before it or the wait for a permit. Compiles shorter
+than two seconds, failed ones, ones a [build server](/build-servers) ran, and
+ones nested inside another compiler's permit are not measured, and Windows,
+which does not report the CPU time of finished child processes, measures none.
+Without a memory budget, CPU learning is off: other compiles stay at one core,
+while native links keep their two-core floor. Memory charges use predicted
+bytes from past measurements. A compile predicted to use 24 GiB on one core therefore
 leaves other cores available for work that fits the remaining memory.
 Each budget allows an oversize request when no running request consumes that
 resource: an oversize memory request still needs CPU room, and an oversize
@@ -240,6 +253,25 @@ waits on its own build or container limit, the existing rule already lets
 other builds or containers start, which can rarely delay the waiting request
 after a pass. Cancelling a waiter or killing its process releases its queue
 position.
+
+Several builds at once can queue hundreds of requests, most of them for work
+that takes tens of milliseconds, such as the C files a build script compiles.
+A queued request does not ask again on a fixed timer. The few at the front of
+the queue notice a released permit within a few milliseconds. A request further
+back sleeps until the queue has moved to within eight places of it. It asks
+again sooner when a request just ahead of it is admitted out of turn, and when
+a permit is released while it fits and the oldest request ahead of it does
+not; in a long queue each release prompts only about eight such requests.
+Failing those it asks again on a timer that grows with the queue: 25 ms with
+six requests queued, a quarter of a second with 64, a second with 250, and
+eight seconds at most. Each wait is stretched by up to half, so that requests
+do not all ask at once, which makes the longest twelve seconds. That is how
+long it can take a request far back to notice that the requests ahead of it
+now wait on their own build or container limit. A compilation that a
+[build server](/build-servers) could take asks again every two seconds at
+least, however long the queue, because it is offered to the servers only when
+it asks. A killed request far back in the queue can stay in the activity
+snapshot until the queue reaches it.
 
 Cache hits do not need compiler permits. If a process dies, the kernel
 releases its permits. For the weighting and recovery details, see
@@ -457,12 +489,26 @@ together.
 `cargo nextest run` waits for capacity once, before its first test. nextest
 lists every test binary before it runs any test and does not time the listing,
 so mbx holds the run's cores there: the number of tests nextest runs at once
-(`--test-threads`, `-j`, or `NEXTEST_TEST_THREADS`; otherwise one per CPU)
 times the cores a test in the run's first binary has used, never more than the
 pool. The tests then draw from that reservation, not from the machine, so a
 busy host never counts toward `slow-timeout` or `terminate-after`. If the pool
 is busy, mbx says on stderr that the run is waiting and names what holds the
-pool. On Linux, the reservation follows what the run's tests hold and wait
+pool.
+
+mbx reads that number where nextest does: `--test-threads` or `-j`, then
+`NEXTEST_TEST_THREADS`, then `test-threads` in the selected profile of
+`.config/nextest.toml` (or `--config-file`) and any `--tool-config-file`,
+following `inherits`. With none of those it is one per CPU, and with
+`--no-capture` it is one. For example, this holds cores for four tests, not
+for the whole machine:
+
+```toml
+# .config/nextest.toml
+[profile.default]
+test-threads = 4
+```
+
+On Linux, the reservation follows what the run's tests hold and wait
 for. Once fewer tests are left than nextest runs at once, the cores the
 finished ones held go back to the machine after five seconds. Tests that keep
 no core busy, for example while they wait on a shared artifact another test

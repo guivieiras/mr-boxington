@@ -109,6 +109,107 @@ fn record_build_in_group(
 }
 
 #[test]
+fn gc_drops_old_receipts_of_deleted_workspaces_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let live = directory.path().join("live");
+    let gone = directory.path().join("gone");
+    let fresh = directory.path().join("fresh");
+    std::fs::create_dir_all(&live).unwrap();
+    let identity = "b".repeat(64);
+    let prediction = ActionPrediction {
+        invocation: CacheDigest::blake3(b"invocation"),
+        action: CacheDigest::blake3(b"action"),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    };
+    for workspace in [&live, &gone, &fresh] {
+        record_build_receipt(
+            &store,
+            &CacheDigest::blake3(b"run").hash,
+            &identity,
+            workspace,
+            None,
+            vec![prediction.clone()],
+        )
+        .unwrap();
+    }
+    // Backdate all but the one that just built, as if from yesterday.
+    let backdate = |workspace: &Path, version: u8| {
+        let path = latest_receipt_path(&store, workspace);
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        receipt["completed_nanos"] = 1_000_000_000u64.into();
+        receipt["version"] = version.into();
+        std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let long_ago = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        crate::filetime_compat::set_file_times(&path, long_ago, long_ago).unwrap();
+    };
+    backdate(&live, 1);
+    backdate(&gone, 1);
+    let unsupported = directory.path().join("unsupported");
+    record_build_receipt(
+        &store,
+        &CacheDigest::blake3(b"run").hash,
+        &identity,
+        &unsupported,
+        None,
+        vec![prediction],
+    )
+    .unwrap();
+    backdate(&unsupported, 99);
+    // An identical rebuild leaves the receipt old but refreshes the record.
+    let rebuilt = directory.path().join("rebuilt");
+    record_build_receipt(
+        &store,
+        &CacheDigest::blake3(b"run").hash,
+        &identity,
+        &rebuilt,
+        None,
+        vec![ActionPrediction {
+            invocation: CacheDigest::blake3(b"invocation"),
+            action: CacheDigest::blake3(b"action"),
+            adapter: "rustc".into(),
+            payload: "{}".into(),
+        }],
+    )
+    .unwrap();
+    // Only the date inside is old, as after an identical rebuild, which
+    // touches the file instead of rewriting it.
+    let path = latest_receipt_path(&store, &rebuilt);
+    let mut receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    receipt["completed_nanos"] = 1_000_000_000u64.into();
+    std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let stray = store.join("build-receipts/v1/checkouts/notes.json");
+    std::fs::copy(latest_receipt_path(&store, &gone), &stray).unwrap();
+
+    gc(&store, u64::MAX).unwrap();
+    gc(&store, u64::MAX).unwrap();
+
+    assert!(latest_receipt_path(&store, &live).exists());
+    assert!(!latest_receipt_path(&store, &gone).exists());
+    assert!(
+        latest_receipt_path(&store, &fresh).exists(),
+        "a receipt still within the export grace stays"
+    );
+    assert!(
+        latest_receipt_path(&store, &rebuilt).exists(),
+        "a receipt touched by a recent identical build stays"
+    );
+    assert!(
+        latest_receipt_path(&store, &gone)
+            .parent()
+            .unwrap()
+            .exists()
+    );
+    assert!(
+        latest_receipt_path(&store, &unsupported).exists(),
+        "a record of another version is left alone"
+    );
+}
+
+#[test]
 fn an_identical_receipt_is_left_standing() {
     let directory = tempfile::tempdir().unwrap();
     let store = directory.path();
@@ -144,7 +245,9 @@ fn an_identical_receipt_is_left_standing() {
     )
     .unwrap();
     let kept = std::fs::metadata(&path).unwrap();
-    assert_eq!(kept.modified().unwrap(), written.modified().unwrap());
+    // The file is touched so pruning can tell when the checkout last built.
+    assert!(kept.modified().unwrap() >= written.modified().unwrap());
+    assert_eq!(kept.len(), written.len());
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -2605,6 +2708,75 @@ fn evicts_objects_no_live_checkout_needs_before_older_rooted_ones() {
     );
 }
 
+#[test]
+fn evicts_rooted_objects_the_latest_build_did_not_use_before_ones_it_did() {
+    // Two checkouts of one lockfile share a manifest identity. The earlier
+    // one built with other flags and is gone; the latest one is live, and
+    // its compilations re-stored an object the earlier one had written. That
+    // object keeps the earlier write's access time, so access time alone
+    // ranks it below an object only the earlier build used.
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let earlier = directory.path().join("earlier");
+    let latest = directory.path().join("latest");
+    std::fs::create_dir_all(&earlier).unwrap();
+    std::fs::create_dir_all(&latest).unwrap();
+    let identity = "a".repeat(64);
+
+    let only_earlier = store_object(&store, b"0123456789");
+    let shared = store_object(&store, b"abcdefghij");
+    let earlier_action = store_result(
+        &store,
+        "earlier action",
+        &[only_earlier.clone(), shared.clone()],
+    );
+    let latest_action = store_result(&store, "latest action", std::slice::from_ref(&shared));
+    record_build(
+        &store,
+        &identity,
+        &earlier,
+        std::slice::from_ref(&earlier_action),
+    );
+    // The manifest keeps every invocation either build predicted, so both
+    // actions stay rooted while the latest checkout lives.
+    record_build(
+        &store,
+        &identity,
+        &latest,
+        &[earlier_action, latest_action.clone()],
+    );
+    record_build_receipt(
+        &store,
+        &"c".repeat(64),
+        &identity,
+        &latest,
+        None,
+        vec![ActionPrediction {
+            invocation: CacheDigest::blake3(b"latest invocation"),
+            action: latest_action,
+            adapter: "rustc".into(),
+            payload: "{}".into(),
+        }],
+    )
+    .unwrap();
+    // Both written the same day, so no build's use refreshed either.
+    age(&store, &shared, Duration::from_secs(2 * 60 * 60));
+    age(&store, &only_earlier, Duration::from_secs(60 * 60));
+    std::fs::remove_dir_all(&earlier).unwrap();
+
+    gc(&store, stats(&store).unwrap().total_bytes() - 10).unwrap();
+
+    let cas = LocalCas::new(&store);
+    assert!(
+        cas.find(&shared).unwrap().is_some(),
+        "the latest build of a live checkout used this object"
+    );
+    assert!(
+        cas.find(&only_earlier).unwrap().is_none(),
+        "only a build that no longer exists used this object"
+    );
+}
+
 /// Record a checkout whose manifest predicts one compilation per package, each
 /// with one output, and return the outputs in the same order.
 fn record_packages<const N: usize>(
@@ -3020,6 +3192,25 @@ fn drops_manifests_and_locks_no_checkout_claims() {
     let old = Duration::from_secs(3 * 24 * 60 * 60);
     let kept = write_manifest_aged(&store, &claimed, 10, old);
     let dropped = write_manifest_aged(&store, &unclaimed, 100, old);
+    // Compiler records: one per manifest, one a stopped build left without a
+    // manifest, and one a running build is still writing.
+    let records = [
+        (&claimed, old),
+        (&unclaimed, old),
+        (&"4".repeat(64), old),
+        (&"5".repeat(64), Duration::from_secs(60)),
+    ]
+    .map(|(identity, age)| {
+        let path = mbx_cache_core::compiler_record_path(&store, identity).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{}").unwrap();
+        crate::filetime_compat::set_file_mtime(
+            &path,
+            filetime::FileTime::from_system_time(SystemTime::now() - age),
+        )
+        .unwrap();
+        path
+    });
     // Left behind by a manifest that is already gone.
     let orphan_lock = task_manifest_lock_path(&store, &"3".repeat(64));
     std::fs::write(&orphan_lock, b"").unwrap();
@@ -3043,6 +3234,11 @@ fn drops_manifests_and_locks_no_checkout_claims() {
     assert!(!dropped.exists());
     assert!(!task_manifest_lock_path(&store, &unclaimed).exists());
     assert!(!orphan_lock.exists());
+    // A compiler record goes with its manifest, or once idle without one.
+    assert!(records[0].exists());
+    assert!(!records[1].exists());
+    assert!(!records[2].exists());
+    assert!(records[3].exists());
 }
 
 #[test]
@@ -3076,6 +3272,48 @@ fn keeps_an_unclaimed_manifest_another_process_has_locked() {
 
     assert_eq!(outcome.removed_task_manifests, 0);
     assert!(path.exists());
+}
+
+#[test]
+fn keeps_a_compiler_record_whose_task_another_process_has_locked() {
+    // A build writes its record under the manifest's lock, so a sweep that
+    // found an old record waits on the build rather than removing the record
+    // the build is replacing.
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let identity = "6".repeat(64);
+    let path = mbx_cache_core::compiler_record_path(store, &identity).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{}").unwrap();
+    crate::filetime_compat::set_file_mtime(
+        &path,
+        filetime::FileTime::from_system_time(
+            SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60),
+        ),
+    )
+    .unwrap();
+    let lock_path = task_manifest_lock_path(store, &identity);
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let mut held = fslock::LockFile::open(&lock_path).unwrap();
+    held.lock().unwrap();
+
+    gc(store, u64::MAX).unwrap();
+    assert!(path.exists());
+
+    held.unlock().unwrap();
+    gc(store, u64::MAX).unwrap();
+    assert!(!path.exists());
+    // Kept, since a build may be waiting on it, until it too is idle.
+    assert!(lock_path.exists());
+    crate::filetime_compat::set_file_mtime(
+        &lock_path,
+        filetime::FileTime::from_system_time(
+            SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60),
+        ),
+    )
+    .unwrap();
+    gc(store, u64::MAX).unwrap();
+    assert!(!lock_path.exists());
 }
 
 #[test]

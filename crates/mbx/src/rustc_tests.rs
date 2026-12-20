@@ -2096,7 +2096,10 @@ fn only_a_vanished_compiler_input_is_a_quiet_prediction_miss() {
 #[test]
 fn mbx_incremental_safety_tracks_optimization_lto_and_codegen_units() {
     let safe = |arguments: &[&str]| {
-        mbx_incremental_is_safe(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+        mbx_incremental_is_safe(
+            &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
+            false,
+        )
     };
     assert!(safe(&["-C", "opt-level=0"]));
     for level in ["1", "2", "3", "s", "z"] {
@@ -2175,7 +2178,10 @@ fn mbx_incremental_safety_tracks_optimization_lto_and_codegen_units() {
 fn mbx_incremental_safety_reads_underscored_option_names() {
     // rustc accepts `_` for `-` in a codegen option's name.
     let reason = |arguments: &[&str]| {
-        mbx_incremental_unsafe_reason(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+        mbx_incremental_unsafe_reason(
+            &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
+            false,
+        )
     };
     let pairs = [
         (vec!["-Copt-level=2"], vec!["-Copt_level=2"]),
@@ -2211,7 +2217,10 @@ fn mbx_incremental_safety_reads_underscored_option_names() {
 #[test]
 fn mbx_incremental_safety_refuses_linker_plugin_lto() {
     let reason = |arguments: &[&str]| {
-        mbx_incremental_unsafe_reason(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+        mbx_incremental_unsafe_reason(
+            &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
+            false,
+        )
     };
     for arguments in [
         vec!["-Clinker-plugin-lto"],
@@ -2242,9 +2251,9 @@ fn mbx_incremental_safety_refuses_linker_plugin_lto() {
 fn mbx_incremental_safety_ignores_non_utf8_arguments() {
     use std::os::unix::ffi::OsStringExt as _;
     let arguments = vec![OsString::from_vec(vec![0xff]), "-Copt-level=0".into()];
-    assert!(mbx_incremental_is_safe(&arguments));
+    assert!(mbx_incremental_is_safe(&arguments, false));
     let arguments = vec![OsString::from_vec(vec![0xff]), "-Clto=thin".into()];
-    assert!(!mbx_incremental_is_safe(&arguments));
+    assert!(!mbx_incremental_is_safe(&arguments, false));
 }
 
 #[test]
@@ -2257,7 +2266,7 @@ fn mbx_incremental_safety_expands_response_files() {
         std::fs::write(&response, contents).unwrap();
         let mut arguments = vec![argument.clone()];
         arguments.extend(overrides.iter().map(OsString::from));
-        mbx_incremental_is_safe(&arguments)
+        mbx_incremental_is_safe(&arguments, false)
     };
 
     assert!(!safe("-C\nopt-level=3\n", &[]));
@@ -2282,9 +2291,30 @@ fn bypassed_library_incremental_gate_keeps_safe_and_rejects_optimized_invocation
     .into_iter()
     .map(OsString::from)
     .collect::<Vec<_>>();
-    assert!(bypassed_library_incremental_flag(&arguments, Bypass::Other).is_none());
+    assert!(
+        bypassed_library_incremental_flag(OsStr::new("rustc"), &arguments, Bypass::Other).is_none()
+    );
     assert!(!bypassed_library_incremental_is_enabled(
-        &arguments, true, false
+        false, &arguments, true, false
+    ));
+    // `-Copt-level=3` keeps the refusal even on a compiler that builds each
+    // session from scratch; opt-level 1 does not.
+    assert!(!bypassed_library_incremental_is_enabled(
+        true, &arguments, true, false
+    ));
+    let development = [
+        "--crate-type=staticlib",
+        "--crate-name=library",
+        "-Copt-level=1",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect::<Vec<_>>();
+    assert!(bypassed_library_incremental_is_enabled(
+        true,
+        &development,
+        true,
+        false
     ));
 
     let safe = [
@@ -2295,11 +2325,15 @@ fn bypassed_library_incremental_gate_keeps_safe_and_rejects_optimized_invocation
     .into_iter()
     .map(OsString::from)
     .collect::<Vec<_>>();
-    assert!(bypassed_library_incremental_is_enabled(&safe, true, false));
-    assert!(!bypassed_library_incremental_is_enabled(
-        &safe, false, false
+    assert!(bypassed_library_incremental_is_enabled(
+        false, &safe, true, false
     ));
-    assert!(!bypassed_library_incremental_is_enabled(&safe, true, true));
+    assert!(!bypassed_library_incremental_is_enabled(
+        false, &safe, false, false
+    ));
+    assert!(!bypassed_library_incremental_is_enabled(
+        false, &safe, true, true
+    ));
 }
 
 #[test]
@@ -2865,4 +2899,144 @@ fn convergence_never_replaces_the_dep_info() {
         convergence_plan(&fresh, &stored, "demo.d"),
         ConvergencePlan::Replace(vec!["libdemo.rlib".into()])
     );
+}
+
+#[test]
+fn a_compilation_kind_names_what_a_compiler_change_does_not_alter() {
+    let kind = |driver: Option<&str>, extra: &[&str]| {
+        let arguments: Vec<OsString> = [
+            "--crate-name",
+            "serde",
+            "src/lib.rs",
+            "--crate-type",
+            "lib",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "metadata=0123456789abcdef",
+            "--out-dir",
+            "/work/target/debug/deps",
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .map(OsString::from)
+        .collect();
+        let invocation = RustcInvocation::parse(&arguments).unwrap();
+        compilation_kind(&arguments, &invocation, driver)
+    };
+    let test = kind(None, &["--emit=dep-info,link"]);
+    let check = kind(None, &["--emit=dep-info,metadata"]);
+    let clippy = kind(
+        Some("clippy 0.1.101 (0b4f4a3e1 2026-11-30)"),
+        &["--emit=dep-info,metadata"],
+    );
+    let release = kind(None, &["--emit=dep-info,link", "-C", "opt-level=3"]);
+    let other_crate = {
+        let arguments: Vec<OsString> = [
+            "--crate-name",
+            "tokio",
+            "src/lib.rs",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "dep-info,link",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "metadata=fedcba9876543210",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let invocation = RustcInvocation::parse(&arguments).unwrap();
+        compilation_kind(&arguments, &invocation, None)
+    };
+
+    assert!(test.starts_with("rustc;lib;dep-info,link;"), "{test}");
+    assert!(
+        clippy.starts_with("clippy;lib;dep-info,metadata;"),
+        "{clippy}"
+    );
+    // `cargo test` and Clippy compile different kinds, and so do profiles.
+    let kinds = BTreeSet::from([&test, &check, &clippy, &release]);
+    assert_eq!(kinds.len(), 4, "{kinds:?}");
+    // Crates of one kind share it, whatever Cargo's per-compiler metadata hash.
+    assert_eq!(test, other_crate);
+    // Cargo moves a long command line into a response file.
+    let directory = tempfile::tempdir().unwrap();
+    let argfile = directory.path().join("rustc-args");
+    std::fs::write(
+        &argfile,
+        "--crate-name\nserde\nsrc/lib.rs\n--crate-type\nlib\n--emit=dep-info,link\n-C\ndebuginfo=2\n-C\nmetadata=0123456789abcdef\n",
+    )
+    .unwrap();
+    let response = vec![OsString::from(format!("@{}", argfile.display()))];
+    let invocation = RustcInvocation::parse(&response).unwrap();
+    assert_eq!(compilation_kind(&response, &invocation, None), test);
+    // An output's path is not part of what it is.
+    assert_eq!(
+        test,
+        kind(
+            None,
+            &["--emit=dep-info,link=/work/target/debug/deps/libserde.rlib"]
+        )
+    );
+}
+
+#[test]
+fn a_compiler_label_is_the_first_line_of_its_version() {
+    assert_eq!(
+        compiler_label(
+            "rustc 1.100.1 (5a2b1c9d0 2026-11-20); commit-hash: 5a2b1c9d0; commit-date: 2026-11-20; LLVM version: 21.1.0"
+        ),
+        "rustc 1.100.1 (5a2b1c9d0 2026-11-20)"
+    );
+}
+
+#[test]
+fn fresh_incremental_sessions_lift_the_local_thinlto_guard() {
+    let optimized: Vec<OsString> = ["-Copt-level=1", "-Ccodegen-units=8"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    assert!(!mbx_incremental_is_safe(&optimized, false));
+    assert!(mbx_incremental_is_safe(&optimized, true));
+    // Higher levels are release-like and keep the refusal on every compiler.
+    for level in ["2", "3", "s", "z"] {
+        let arguments = vec![OsString::from(format!("-Copt-level={level}"))];
+        assert!(!mbx_incremental_is_safe(&arguments, true), "{level}");
+    }
+    assert!(!mbx_incremental_is_safe(&[OsString::from("-O")], true));
+    // Explicit and linker-plugin LTO stay refused whatever the compiler.
+    for flag in ["-Clto=thin", "-Clto", "-Clinker-plugin-lto"] {
+        let arguments = vec![OsString::from("-Copt-level=1"), OsString::from(flag)];
+        assert!(!mbx_incremental_is_safe(&arguments, true), "{flag}");
+    }
+}
+
+#[test]
+fn only_compilers_with_fresh_sessions_are_recognized() {
+    for version in [
+        "rustc 1.100.0 (abc 2026-12-01)",
+        "rustc 1.100.1 (abc 2026-12-10)",
+        "rustc 1.100.0-beta.2 (abc 2026-11-20)",
+        "rustc 1.101.0-nightly (abc 2026-12-15)",
+        "rustc 1.101.0-beta.1 (abc 2026-12-15)",
+        "rustc 2.0.0 (abc 2030-01-01)",
+    ] {
+        assert!(release_builds_sessions_from_scratch(version), "{version}");
+    }
+    for version in [
+        "rustc 1.99.1 (abc 2026-11-01)",
+        "rustc 1.100.0-nightly (abc 2026-10-01)",
+        "rustc 1.100.0-dev",
+        "rustc 1.9.0 (abc 2020-01-01)",
+        "rustc nonsense",
+        "rustc 1.100 (abc 2026-12-01)",
+        "rustc 1.100.invalid (abc 2026-12-01)",
+        "rustc 1.100.0foo (abc 2026-12-01)",
+        "",
+    ] {
+        assert!(!release_builds_sessions_from_scratch(version), "{version}");
+    }
 }

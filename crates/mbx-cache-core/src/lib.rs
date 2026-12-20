@@ -46,6 +46,7 @@ mod path_mapping;
 pub mod prefix_coding;
 mod reachability;
 mod remote_http;
+mod remote_oci;
 mod remote_s3;
 mod shared_file;
 mod sigv4;
@@ -56,13 +57,14 @@ mod uploads;
 pub use action_slot::ActionSlot;
 pub use agent::{
     AGENT_PROTOCOL_VERSION, ActionDiagnostic, AgentEvent, AgentEventObserver, AgentRemoteCache,
-    AgentRequest, AgentResponse, AgentStats, CacheAgent, CompileMetadata, CompilerStats,
-    FileDigestCache, FileDigestResolution, FileDigestScope, FileIdentity, FileObjectIdentity,
-    FileSnapshot, HitSourceStats, IncrementalState, NoFileDigestCache, PinnedFile, PinnedState,
+    AgentRequest, AgentResponse, AgentStats, COMPILATION_RECORDED, COMPILATION_UNCONSULTED,
+    CacheAgent, CompilationRecord, CompileMetadata, CompilerStats, FileDigestCache,
+    FileDigestResolution, FileDigestScope, FileIdentity, FileObjectIdentity, FileSnapshot,
+    HitSourceStats, IncrementalState, NoFileDigestCache, PinnedFile, PinnedState,
     RecordedFileDigest, RestoreStats, SharedStateMetrics, TASK_MANIFEST_GENERATION,
-    ValidatedFileDigest, WrapperSpan, WrapperTiming, digest_file, digest_file_validated,
-    generation_task_identity, is_task_identity, merge_task_action_predictions,
-    task_manifest_actions,
+    ValidatedFileDigest, WrapperSpan, WrapperTiming, compiler_record_dir, compiler_record_path,
+    digest_file, digest_file_validated, generation_task_identity, is_task_identity,
+    merge_task_action_predictions, task_manifest_actions,
 };
 pub use client::BlockingAgentClient;
 pub use imds::{InstanceRoleCredentials, TemporaryCredentials};
@@ -94,6 +96,8 @@ use remote_http::HttpRemoteCache;
 #[doc(hidden)]
 pub use remote_http::fuzz_decode_blob_pack;
 pub(crate) use remote_http::{BlobPackLimits, blob_pack_chunk};
+use remote_oci::OciRemoteCache;
+pub use remote_oci::{OciRemoteCacheConfig, parse_oci_url, reject_oci_parent_segments};
 use remote_s3::S3RemoteCache;
 pub use remote_s3::{S3ConditionalWrites, S3RemoteCacheConfig};
 pub use shared_file::{clone_or_copy, open_shared_lock, shared_tempfile_builder};
@@ -350,6 +354,7 @@ pub struct RemoteCacheClient {
 enum Backend {
     Http(HttpRemoteCache),
     S3(S3RemoteCache),
+    Oci(OciRemoteCache),
 }
 
 impl RemoteCacheClient {
@@ -373,6 +378,7 @@ impl RemoteCacheClient {
         match &mut self.backend {
             Backend::Http(client) => client.set_read_stall_budget(budget),
             Backend::S3(store) => store.set_read_stall_budget(budget),
+            Backend::Oci(store) => store.set_read_stall_budget(budget),
         }
         self
     }
@@ -390,6 +396,7 @@ impl RemoteCacheClient {
         match &mut self.backend {
             Backend::Http(client) => client.set_write_stall_budget(budget),
             Backend::S3(store) => store.set_write_stall_budget(budget),
+            Backend::Oci(store) => store.set_write_stall_budget(budget),
         }
         self
     }
@@ -400,6 +407,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.writes_abandoned(),
             Backend::S3(store) => store.writes_abandoned(),
+            Backend::Oci(store) => store.writes_abandoned(),
         }
     }
 
@@ -415,6 +423,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.is_unreachable(),
             Backend::S3(store) => store.is_unreachable(),
+            Backend::Oci(store) => store.is_unreachable(),
         }
     }
 
@@ -425,6 +434,16 @@ impl RemoteCacheClient {
     pub fn new_s3(config: S3RemoteCacheConfig) -> Result<Self> {
         Ok(Self {
             backend: Backend::S3(S3RemoteCache::new(config)?),
+        })
+    }
+
+    /// Construct a client backed by an OCI registry.
+    ///
+    /// The registry answers the same lookups a cache server does, without the
+    /// extensions built on top of the protocol. See [`OciRemoteCacheConfig`].
+    pub fn new_oci(config: OciRemoteCacheConfig) -> Result<Self> {
+        Ok(Self {
+            backend: Backend::Oci(OciRemoteCache::new(config)?),
         })
     }
 
@@ -456,6 +475,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.check_connection().await,
             Backend::S3(store) => store.check_connection().await,
+            Backend::Oci(store) => store.check_connection().await,
         }
     }
 
@@ -467,7 +487,7 @@ impl RemoteCacheClient {
     pub async fn action_schemas(&self) -> Result<BTreeMap<String, u8>> {
         match &self.backend {
             Backend::Http(client) => client.action_schemas().await,
-            Backend::S3(_) => Ok(BTreeMap::new()),
+            Backend::S3(_) | Backend::Oci(_) => Ok(BTreeMap::new()),
         }
     }
 
@@ -482,7 +502,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.accepts_action_schema(kind, schema).await,
             // An object store stores whatever it is given.
-            Backend::S3(_) => Ok(true),
+            Backend::S3(_) | Backend::Oci(_) => Ok(true),
         }
     }
 
@@ -499,6 +519,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.get_blob_pack(digests, staging_dir).await,
             Backend::S3(store) => store.get_blob_pack(digests, staging_dir).await,
+            Backend::Oci(store) => store.get_blob_pack(digests, staging_dir).await,
         }
     }
 
@@ -519,6 +540,11 @@ impl RemoteCacheClient {
                     .get_blob_pack_with_limit(digests, staging_dir, max_bytes)
                     .await
             }
+            Backend::Oci(store) => {
+                store
+                    .get_blob_pack_with_limit(digests, staging_dir, max_bytes)
+                    .await
+            }
         }
     }
 
@@ -526,7 +552,7 @@ impl RemoteCacheClient {
     pub(crate) async fn blob_pack_limits(&self) -> Result<Option<BlobPackLimits>> {
         match &self.backend {
             Backend::Http(client) => client.blob_pack_limits().await,
-            Backend::S3(_) => Ok(None),
+            Backend::S3(_) | Backend::Oci(_) => Ok(None),
         }
     }
 
@@ -538,6 +564,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.get_action_result(action).await,
             Backend::S3(store) => store.get_action_result(action).await,
+            Backend::Oci(store) => store.get_action_result(action).await,
         }
     }
 
@@ -548,6 +575,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.action_batch_limit().await,
             Backend::S3(store) => store.action_batch_limit().await,
+            Backend::Oci(store) => store.action_batch_limit().await,
         }
     }
 
@@ -564,6 +592,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.get_action_results(actions).await,
             Backend::S3(store) => store.get_action_results(actions).await,
+            Backend::Oci(store) => store.get_action_results(actions).await,
         }
     }
 
@@ -572,6 +601,23 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.put_action_result(result).await,
             Backend::S3(store) => store.put_action_result(result).await,
+            Backend::Oci(store) => store.put_action_result(result).await,
+        }
+    }
+
+    /// Publish a result over one of `broken`, which can no longer be restored.
+    ///
+    /// A bucket keeps the first record written for an action unless told to
+    /// overwrite it. A server is sent the result as usual and decides.
+    pub(crate) async fn replace_action_result(
+        &self,
+        result: &RemoteActionResult,
+        broken: &[RemoteActionResult],
+    ) -> Result<()> {
+        match &self.backend {
+            Backend::Http(client) => client.put_action_result(result).await,
+            Backend::S3(store) => store.replace_action_result(result, broken).await,
+            Backend::Oci(store) => store.replace_action_result(result, broken).await,
         }
     }
 
@@ -585,7 +631,7 @@ impl RemoteCacheClient {
     ) -> Result<Option<ActionPromiseState>> {
         match &self.backend {
             Backend::Http(client) => client.join_action_promise(invocation, adapter).await,
-            Backend::S3(_) => Ok(None),
+            Backend::S3(_) | Backend::Oci(_) => Ok(None),
         }
     }
 
@@ -599,7 +645,7 @@ impl RemoteCacheClient {
     ) -> Result<bool> {
         match &self.backend {
             Backend::Http(client) => client.complete_action_promise(invocation, completion).await,
-            Backend::S3(_) => Ok(false),
+            Backend::S3(_) | Backend::Oci(_) => Ok(false),
         }
     }
 
@@ -611,6 +657,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.get_action_manifest(key).await,
             Backend::S3(store) => store.get_action_manifest(key).await,
+            Backend::Oci(store) => store.get_action_manifest(key).await,
         }
     }
 
@@ -624,6 +671,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.put_action_manifest(key, bytes, expected_etag).await,
             Backend::S3(store) => store.put_action_manifest(key, bytes, expected_etag).await,
+            Backend::Oci(store) => store.put_action_manifest(key, bytes, expected_etag).await,
         }
     }
 
@@ -636,6 +684,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(_) => true,
             Backend::S3(store) => store.manifest_writes_are_conditional(),
+            Backend::Oci(store) => store.manifest_writes_are_conditional(),
         }
     }
 
@@ -663,6 +712,11 @@ impl RemoteCacheClient {
                     .put_action_manifest_unconditionally(key, manifest)
                     .await
             }
+            Backend::Oci(store) => {
+                store
+                    .put_action_manifest_unconditionally(key, manifest)
+                    .await
+            }
         }
     }
 
@@ -675,6 +729,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.get_blob(digest, media_type).await,
             Backend::S3(store) => store.get_blob(digest, media_type).await,
+            Backend::Oci(store) => store.get_blob(digest, media_type).await,
         }
     }
 
@@ -687,6 +742,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.get_blob_file(digest, staging_dir).await,
             Backend::S3(store) => store.get_blob_file(digest, staging_dir).await,
+            Backend::Oci(store) => store.get_blob_file(digest, staging_dir).await,
         }
     }
 
@@ -697,6 +753,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.blob_pack_upload_limits().await,
             Backend::S3(store) => store.blob_pack_upload_limits().await,
+            Backend::Oci(store) => store.blob_pack_upload_limits().await,
         }
     }
 
@@ -711,6 +768,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.put_blob_pack(uploads).await,
             Backend::S3(store) => store.put_blob_pack(uploads).await,
+            Backend::Oci(store) => store.put_blob_pack(uploads).await,
         }
     }
 
@@ -719,6 +777,7 @@ impl RemoteCacheClient {
         match &self.backend {
             Backend::Http(client) => client.put_blob(upload).await,
             Backend::S3(store) => store.put_blob(upload).await,
+            Backend::Oci(store) => store.put_blob(upload).await,
         }
     }
 }
@@ -848,6 +907,24 @@ pub(crate) enum TransientRequest {
         throttled: bool,
         retry_after: Option<Duration>,
     },
+    /// A registry asked to be retried. `throttled` is HTTP 429.
+    Registry {
+        throttled: bool,
+        retry_after: Option<Duration>,
+    },
+}
+
+/// The remote cache does not hold a blob it was asked for.
+///
+/// Expected once a bucket or server has expired a blob that a result still
+/// names, which costs that result and nothing else.
+#[derive(Debug)]
+pub(crate) struct RemoteBlobAbsent;
+
+impl std::fmt::Display for RemoteBlobAbsent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the remote cache does not hold this blob")
+    }
 }
 
 /// Whether a remote request failed because the server rate limited it.
@@ -856,15 +933,55 @@ pub(crate) enum TransientRequest {
 pub fn is_remote_throttled(error: &eyre::Report) -> bool {
     matches!(
         error.downcast_ref::<TransientRequest>(),
-        Some(TransientRequest::S3 {
-            throttled: true,
-            ..
-        })
+        Some(
+            TransientRequest::S3 {
+                throttled: true,
+                ..
+            } | TransientRequest::Registry {
+                throttled: true,
+                ..
+            },
+        )
     ) || error.chain().any(|source| {
-        source
+        matches!(
+            source.downcast_ref::<TransientRequest>(),
+            Some(
+                TransientRequest::S3 {
+                    throttled: true,
+                    ..
+                } | TransientRequest::Registry {
+                    throttled: true,
+                    ..
+                }
+            )
+        ) || source
             .downcast_ref::<reqwest::Error>()
             .and_then(reqwest::Error::status)
             == Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
+    })
+}
+
+/// Whether an OCI registry answered 429. Only registries pause every request
+/// on it; S3 keeps its per-request retry accounting.
+/// Whether the error came from an OCI registry, not S3 or the cache server.
+pub(crate) fn is_registry_error(error: &eyre::Report) -> bool {
+    error.chain().any(|source| {
+        matches!(
+            source.downcast_ref::<TransientRequest>(),
+            Some(TransientRequest::Registry { .. })
+        )
+    })
+}
+
+pub(crate) fn is_registry_throttled(error: &eyre::Report) -> bool {
+    error.chain().any(|source| {
+        matches!(
+            source.downcast_ref::<TransientRequest>(),
+            Some(TransientRequest::Registry {
+                throttled: true,
+                ..
+            })
+        )
     })
 }
 
@@ -873,7 +990,7 @@ impl std::fmt::Display for TransientRequest {
         formatter.write_str(match self {
             Self::Other(message) => message,
             Self::Conflict => "conditional request conflict",
-            Self::S3 { .. } => "the store asked to be retried",
+            Self::S3 { .. } | Self::Registry { .. } => "the store asked to be retried",
         })
     }
 }
@@ -885,10 +1002,16 @@ impl std::error::Error for TransientRequest {}
 /// response.
 pub(crate) fn requested_retry_wait(error: &eyre::Report) -> Option<Duration> {
     match error.downcast_ref::<TransientRequest>() {
-        Some(TransientRequest::S3 {
-            retry_after: Some(retry_after),
-            ..
-        }) => Some(*retry_after),
+        Some(
+            TransientRequest::S3 {
+                retry_after: Some(retry_after),
+                ..
+            }
+            | TransientRequest::Registry {
+                retry_after: Some(retry_after),
+                ..
+            },
+        ) => Some(*retry_after),
         _ => None,
     }
 }
@@ -930,6 +1053,13 @@ pub(crate) fn is_transient(error: &eyre::Report) -> bool {
     })
 }
 
+/// Most retries one request spends on 429s once its ordinary retries are used.
+const MAX_THROTTLED_RETRIES: u32 = 100;
+/// The longest one throttled retry of a request without a stall budget sleeps,
+/// and the most such a request sleeps in all.
+const MAX_UNBUDGETED_THROTTLE_WAIT: Duration = Duration::from_secs(30);
+const MAX_UNBUDGETED_THROTTLE_TOTAL: Duration = Duration::from_secs(300);
+
 async fn retry_async<F, Fut, T>(verb: &str, url: &Url, retries: i64, operation: F) -> Result<T>
 where
     F: FnMut() -> Fut,
@@ -950,6 +1080,36 @@ async fn retry_async_within<F, Fut, T>(
     verb: &str,
     url: &Url,
     retries: i64,
+    operation: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_with(budget, budget.is_some(), verb, url, retries, operation).await
+}
+
+/// [`retry_async`] for a request that shares a registry's throttle pause but
+/// not its upload budget: a 429 does not use up its ordinary retries.
+async fn retry_async_throttled<F, Fut, T>(
+    verb: &str,
+    url: &Url,
+    retries: i64,
+    operation: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_with(None, true, verb, url, retries, operation).await
+}
+
+async fn retry_with<F, Fut, T>(
+    budget: Option<&stall::StallBudget>,
+    extend_throttled: bool,
+    verb: &str,
+    url: &Url,
+    retries: i64,
     mut operation: F,
 ) -> Result<T>
 where
@@ -959,17 +1119,33 @@ where
     let mut delays = retry_delays(retries);
     let mut attempt = 1;
     let mut failed_attempt = None;
+    let mut throttled_retries = 0u32;
+    let mut throttled_wait = Duration::ZERO;
     loop {
         let started_at = Instant::now();
         match operation().await {
             Ok(value) => return Ok(value),
             Err(error) if is_transient(&error) => {
-                let Some(delay) = delays.next() else {
-                    return Err(error);
+                // A throttling registry is busy, not failing: its pauses are
+                // bounded by the stall budget's throttle allowance, so they do
+                // not use up the retries meant for ordinary failures.
+                let throttled = extend_throttled && is_registry_throttled(&error);
+                throttled_retries += u32::from(throttled);
+                let delay = if throttled {
+                    if throttled_retries > MAX_THROTTLED_RETRIES {
+                        return Err(error);
+                    }
+                    Duration::from_millis(200)
+                } else {
+                    let Some(delay) = delays.next() else {
+                        return Err(error);
+                    };
+                    delay
                 };
                 let requested = requested_retry_wait(&error);
                 if let (Some(budget), Some(wait)) = (budget, requested)
                     && !is_write_conflict(&error)
+                    && !is_registry_throttled(&error)
                 {
                     budget.charge(wait);
                     budget.check()?;
@@ -978,11 +1154,46 @@ where
                     Some(retry_after) => delay.max(retry_after),
                     None => delay,
                 };
+                // A request with no upload budget to abandon (a read) bounds its
+                // own throttle waits: one wait is capped, and so is their total.
+                let unbounded = budget.is_none_or(stall::StallBudget::is_unlimited);
+                let delay = if extend_throttled && unbounded && is_registry_error(&error) {
+                    let delay = delay.min(MAX_UNBUDGETED_THROTTLE_WAIT);
+                    throttled_wait += delay;
+                    if throttled_wait > MAX_UNBUDGETED_THROTTLE_TOTAL {
+                        return Err(error);
+                    }
+                    delay
+                } else {
+                    delay
+                };
                 warn!(
                     "HTTP {verb} {url} attempt {attempt} failed after {:?} (transient): {error}; retrying in {delay:?}",
                     started_at.elapsed()
                 );
-                tokio::time::sleep(delay).await;
+                // Sliced, so a session whose uploads were abandoned meanwhile
+                // does not sleep out a long `Retry-After`.
+                let wake = Instant::now() + delay;
+                loop {
+                    let left = wake.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    let slice = left.min(Duration::from_secs(1));
+                    tokio::time::sleep(slice).await;
+                    if throttled {
+                        // Waiting on a registry is not time it cost an attempt.
+                        stall::note_paused(slice);
+                    }
+                    if let Some(budget) = budget {
+                        budget.check()?;
+                    }
+                    // A lookup's deadline ends the sleep too, not only the
+                    // wait on a shared pause.
+                    stall::LOOKUP_DEADLINE
+                        .try_with(stall::LookupDeadline::check)
+                        .unwrap_or(Ok(()))?;
+                }
                 attempt += 1;
                 failed_attempt = Some(error);
             }

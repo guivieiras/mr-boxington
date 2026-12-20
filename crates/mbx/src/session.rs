@@ -1,7 +1,7 @@
 //! Build-session lifecycle: the cache agent, its transport, and the rustc shim
 //! that cargo invokes through `RUSTC_WRAPPER`.
 
-use crate::config::{Config, MinFree};
+use crate::config::{Config, MinFree, SweepTriggers};
 use crate::events::{ActionDetail, ActionOutcome, EventWriter};
 use crate::util::duration_ns;
 use eyre::Result;
@@ -40,8 +40,9 @@ pub(crate) mod workspace;
 use client::validate_handshake_response;
 use client::{request_agent_at, request_standalone_agent};
 pub(crate) use diagnostics::{
-    note, report_shim_debug, report_shim_error, report_shim_flight_join_debug,
-    report_shim_progress, report_shim_wait_debug, report_shim_warning, reserve_stderr_for_compiler,
+    note, report_restore_failure, report_shim_debug, report_shim_error,
+    report_shim_flight_join_debug, report_shim_progress, report_shim_wait_debug,
+    report_shim_warning, reserve_stderr_for_compiler,
 };
 pub(crate) use server::listener_unavailable;
 use server::spawn_server;
@@ -63,8 +64,8 @@ pub(crate) use stats::display_stats;
 pub(crate) use stats::session_was_active;
 #[cfg(test)]
 use stats::{
-    ci_summary, shared_state_summary, short_summary, should_display_short_stats,
-    should_display_stats, stale_manifest_note,
+    ci_summary, compiler_change_note, shared_state_summary, short_summary,
+    should_display_short_stats, should_display_stats,
 };
 
 pub const RUSTC_SHIM_STEM: &str = "mbx-rustc";
@@ -107,6 +108,13 @@ pub(crate) const STORE_HARDLINK_ENV: &str = "MBX_SESSION_STORE_HARDLINK";
 pub(crate) const SHARE_WORKSPACE_ROOT_ENV: &str = "MBX_SHARE_WORKSPACE_ROOT";
 pub(crate) const BUILD_SCRIPT_EXECUTION_ENV: &str = "MBX_BUILD_SCRIPT_EXECUTION";
 pub(crate) const FORWARD_COMPILER_NOTIFICATIONS_ENV: &str = "MBX_FORWARD_COMPILER_NOTIFICATIONS";
+/// Set to `1` when the shim should run inside a wrapper the project already
+/// configured instead of deferring to it.
+pub(crate) const WRAP_EXISTING_WRAPPER_ENV: &str = "MBX_WRAP_EXISTING_WRAPPER";
+/// Set to `1` on the call the shim makes through the project's own wrapper.
+/// The shim behind it caches there, but does not send the compilation to a
+/// build server: the wrapper's controls run on this machine, not on that one.
+pub(crate) const INSIDE_PROJECT_WRAPPER_ENV: &str = "MBX_INSIDE_PROJECT_WRAPPER";
 pub(crate) const BUILD_SCRIPT_SHIM_PATH_ENV: &str = "MBX_BUILD_SCRIPT_SHIM_PATH";
 pub(crate) const AR_DETERMINISM_ENV: &str = "MBX_AR_DETERMINISM";
 pub(crate) const EAGER_INCREMENTAL_ENV: &str = "MBX_SESSION_EAGER_INCREMENTAL";
@@ -126,6 +134,8 @@ pub(crate) const BASELINE_INCREMENTAL_ENV: &str = "MBX_SESSION_BASELINE_INCREMEN
 pub(crate) const COMPILER_WARM_REQUEST_ENV: &str = "MBX_COMPILER_WARM_REQUEST";
 pub(crate) const GC_AUTO_ENV: &str = "MBX_SESSION_GC_AUTO";
 pub(crate) const GC_MIN_FREE_ENV: &str = "MBX_SESSION_GC_MIN_FREE";
+/// The resolved `gc.max_growth_size` in bytes; empty when it is off.
+pub(crate) const GC_MAX_GROWTH_ENV: &str = "MBX_SESSION_GC_MAX_GROWTH";
 pub(crate) const GC_CACHE_DIR_ENV: &str = "MBX_SESSION_GC_CACHE_DIR";
 pub(crate) const GC_TARGET_ROOT_ENV: &str = "MBX_SESSION_GC_TARGET_ROOT";
 pub(crate) const GC_EXECUTABLE_ENV: &str = "MBX_SESSION_GC_EXECUTABLE";
@@ -153,11 +163,16 @@ static SHIM_STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
 /// Encode only the resolved retention input the compiler shim needs. The
 /// share form is resolved against the disk being checked, so it cannot be
 /// turned into one byte value while the Cargo session is starting.
-fn session_gc_environment(config: &Config, min_free: Option<MinFree>) -> Vec<(String, String)> {
-    let min_free = min_free.map_or_else(String::new, |min_free| match min_free {
-        MinFree::ShareOfDisk => "share".into(),
-        MinFree::Bytes(bytes) => bytes.to_string(),
-    });
+fn session_gc_environment(config: &Config, triggers: SweepTriggers) -> Vec<(String, String)> {
+    let min_free = triggers
+        .min_free
+        .map_or_else(String::new, |min_free| match min_free {
+            MinFree::ShareOfDisk => "share".into(),
+            MinFree::Bytes(bytes) => bytes.to_string(),
+        });
+    let max_growth = triggers
+        .max_growth_bytes
+        .map_or_else(String::new, |bytes| bytes.to_string());
     // The shim runs from the crate it is compiling, so a relative cache path
     // would probe that crate's disk and could start a collector for a stray
     // cache there. Keep this session-only path separate from MBX_CACHE_DIR so
@@ -176,6 +191,7 @@ fn session_gc_environment(config: &Config, min_free: Option<MinFree>) -> Vec<(St
     vec![
         (GC_AUTO_ENV.into(), u8::from(config.gc.auto).to_string()),
         (GC_MIN_FREE_ENV.into(), min_free),
+        (GC_MAX_GROWTH_ENV.into(), max_growth),
         (GC_CACHE_DIR_ENV.into(), absolute(&config.cache_dir)),
         (GC_TARGET_ROOT_ENV.into(), absolute(&config.target.root)),
         (GC_EXECUTABLE_ENV.into(), executable),
@@ -190,21 +206,25 @@ pub(crate) fn create_session_dir() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new().prefix("mbx-session-").tempdir()
 }
 
-/// Resolve the session-only low-disk setting without consulting configuration.
-/// A missing or malformed value deliberately disables the shim hook.
-pub(crate) fn low_disk_min_free() -> Option<MinFree> {
-    low_disk_min_free_from_environment(
+/// Resolve the session-only sweep settings without consulting configuration.
+/// A missing or malformed value turns its own check off, and the shim hook
+/// with it once neither is left.
+pub(crate) fn session_sweep_triggers() -> Option<SweepTriggers> {
+    sweep_triggers_from_environment(
         std::env::var(GC_AUTO_ENV).ok().as_deref(),
         std::env::var(GC_MIN_FREE_ENV).ok().as_deref(),
+        std::env::var(GC_MAX_GROWTH_ENV).ok().as_deref(),
     )
 }
 
-/// Check the session's resolved cache disk after a real compiler invocation.
+/// Check the session's resolved cache disk after a real compiler invocation:
+/// for less free space than `gc.min_free_size`, and for more lost since the
+/// last collection than `gc.max_growth_size`.
 ///
 /// Persistent wrappers leave the session-only settings absent or empty, so
 /// they never load configuration just to decide whether to probe the disk.
-pub(crate) fn check_low_disk_after_compile() {
-    let Some(min_free) = low_disk_min_free() else {
+pub(crate) fn check_disk_after_compile() {
+    let Some(triggers) = session_sweep_triggers() else {
         return;
     };
     let session_path = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty());
@@ -218,7 +238,7 @@ pub(crate) fn check_low_disk_after_compile() {
     let mut config = match Config::load() {
         Ok(config) => config,
         Err(error) => {
-            log::debug!("the low-disk sweep check could not load configuration: {error:#}");
+            log::debug!("the sweep check could not load configuration: {error:#}");
             return;
         }
     };
@@ -226,21 +246,29 @@ pub(crate) fn check_low_disk_after_compile() {
     // here would name that crate's disk instead of the session's.
     config.cache_dir = cache_dir.into();
     config.target.root = target_root.into();
-    crate::cli::schedule_low_disk_sweep(&config, min_free, &crate::util::disk_space, &|config| {
-        crate::cli::spawn_collector_from(Path::new(&executable), config)
-    });
+    crate::cli::schedule_sweep_after_compile(
+        &config,
+        triggers,
+        &crate::util::disk_space,
+        &|config| crate::cli::spawn_collector_from(Path::new(&executable), config),
+    );
 }
 
-fn low_disk_min_free_from_environment(
+fn sweep_triggers_from_environment(
     auto: Option<&str>,
     min_free: Option<&str>,
-) -> Option<MinFree> {
+    max_growth: Option<&str>,
+) -> Option<SweepTriggers> {
     (auto == Some("1")).then_some(())?;
-    match min_free? {
-        "share" => Some(MinFree::ShareOfDisk),
-        value if !value.is_empty() => value.parse().ok().map(MinFree::Bytes),
-        _ => None,
-    }
+    let triggers = SweepTriggers {
+        min_free: match min_free {
+            Some("share") => Some(MinFree::ShareOfDisk),
+            Some(value) => value.parse().ok().map(MinFree::Bytes),
+            None => None,
+        },
+        max_growth_bytes: max_growth.and_then(|value| value.parse().ok()),
+    };
+    (triggers != SweepTriggers::default()).then_some(triggers)
 }
 
 /// A cache session: the agent, its listener, and the shim cargo will invoke.
@@ -258,11 +286,13 @@ pub struct CacheSession {
     incremental: bool,
     share_out_dir: bool,
     restore_hardlink: bool,
+    build_servers: Vec<String>,
     store_hardlink: bool,
     share_workspace_root: bool,
     cc_store_path_specific: bool,
     build_script_execution: bool,
     forward_compiler_notifications: bool,
+    wrap_existing_wrapper: bool,
     agent: CacheAgent,
     /// The stream `mbx tui` watches, when event recording is on.
     events: Option<EventStream>,
@@ -328,7 +358,14 @@ impl CacheSession {
         config: &Config,
         events_max_size: Option<u64>,
     ) -> Result<Self> {
-        Self::start_with_jobs(session_dir, config, None, events_max_size, None).await
+        Self::start_with_jobs(
+            session_dir,
+            config,
+            None,
+            events_max_size,
+            SweepTriggers::default(),
+        )
+        .await
     }
 
     /// Start a session with the resolved automatic-collection policy.
@@ -336,9 +373,9 @@ impl CacheSession {
         session_dir: &Path,
         config: &Config,
         events_max_size: Option<u64>,
-        min_free: Option<MinFree>,
+        sweep_triggers: SweepTriggers,
     ) -> Result<Self> {
-        Self::start_with_jobs(session_dir, config, None, events_max_size, min_free).await
+        Self::start_with_jobs(session_dir, config, None, events_max_size, sweep_triggers).await
     }
 
     /// Start a session whose Cargo jobserver limits compiler concurrency.
@@ -350,7 +387,7 @@ impl CacheSession {
         config: &Config,
         cargo_jobs: Option<u64>,
         events_max_size: Option<u64>,
-        min_free: Option<MinFree>,
+        sweep_triggers: SweepTriggers,
     ) -> Result<Self> {
         let session_shims = install_session_shims(session_dir, &config.shims_dir)?;
         let (shim, rustdoc_shim) = (session_shims.rustc, session_shims.rustdoc);
@@ -429,15 +466,17 @@ impl CacheSession {
             incremental: config.incremental,
             share_out_dir: config.share_out_dir,
             restore_hardlink: config.restore_hardlink,
+            build_servers: config.build_servers.clone(),
             store_hardlink: config.store_hardlink_enabled(),
             share_workspace_root: config.share_workspace_root,
             cc_store_path_specific: config.cc_store_path_specific,
             build_script_execution: config.build_script_execution,
             forward_compiler_notifications: config.forward_compiler_notifications,
+            wrap_existing_wrapper: config.wrap_existing_wrapper,
             agent,
             events,
             scheduler_env: crate::scheduler::session_environment_with_jobs(config, cargo_jobs),
-            gc_env: session_gc_environment(config, min_free),
+            gc_env: session_gc_environment(config, sweep_triggers),
             store,
             incremental_root: config.cache_dir.join("incremental"),
             out_dir_root: config.cache_dir.join(crate::out_dir::ROOT),
@@ -601,6 +640,12 @@ impl CacheSession {
             RESTORE_HARDLINK_ENV.into(),
             if self.restore_hardlink { "1" } else { "0" }.into(),
         );
+        // Always stated, like the rest: a value removed here would still be
+        // inherited from the environment the build was started in.
+        environment.insert(
+            crate::build_server::SERVERS_ENV.into(),
+            self.build_servers.join(","),
+        );
         environment.insert(
             STORE_HARDLINK_ENV.into(),
             if self.store_hardlink { "1" } else { "0" }.into(),
@@ -627,6 +672,10 @@ impl CacheSession {
             }
             .into(),
         );
+        environment.insert(
+            WRAP_EXISTING_WRAPPER_ENV.into(),
+            if self.wrap_existing_wrapper { "1" } else { "0" }.into(),
+        );
         for (name, value) in &self.scheduler_env {
             environment.insert(name.clone(), value.clone());
         }
@@ -637,13 +686,19 @@ impl CacheSession {
         if let Some(previous) = environment.insert("RUSTC_WRAPPER".into(), shim.clone())
             && previous != shim
         {
-            deferring_to_wrapper = true;
-            // The shim defers to a wrapper that was already configured rather
-            // than compiling around it, since that wrapper may do more than
-            // cache. Say so, because the alternative is a silent no-op.
-            warn!(
-                "RUSTC_WRAPPER is already set to {previous}; deferring to it, so this build is not cached"
-            );
+            if self.wrap_existing_wrapper {
+                // The shim runs inside that wrapper and caches there.
+                log::debug!("RUSTC_WRAPPER is already set to {previous}; caching inside it");
+            } else {
+                deferring_to_wrapper = true;
+                // The shim defers to a wrapper that was already configured
+                // rather than compiling around it, since that wrapper may do
+                // more than cache. Say so, because the alternative is a
+                // silent no-op.
+                warn!(
+                    "RUSTC_WRAPPER is already set to {previous}; deferring to it, so this build is not cached"
+                );
+            }
             environment.insert(PREVIOUS_RUSTC_WRAPPER_ENV.into(), previous);
         }
         if let Some(previous) = environment.get("RUSTC_WORKSPACE_WRAPPER") {
@@ -1483,18 +1538,23 @@ pub fn run_rustdoc_shim() -> ExitCode {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     match crate::rustdoc::document(&rustdoc, &arguments) {
         Ok(code) => code,
-        Err(_error) => {
-            let _ = request_agent(&[AgentRequest::RecordBypass {
-                kind: "rustdoc".into(),
-            }]);
-            #[cfg(debug_assertions)]
-            eprintln!("mbx[warning]: rustdoc cache bypassed: {_error:#}");
+        Err(error) => {
+            record_rustdoc_bypass(&error);
             run_transparent_rustdoc(rustdoc, arguments)
         }
     }
 }
 
+pub(crate) fn record_rustdoc_bypass(_error: &eyre::Report) {
+    let _ = request_agent(&[AgentRequest::RecordBypass {
+        kind: "rustdoc".into(),
+    }]);
+    #[cfg(debug_assertions)]
+    eprintln!("mbx[warning]: rustdoc cache bypassed: {_error:#}");
+}
+
 fn run_transparent_rustdoc(rustdoc: OsString, arguments: Vec<OsString>) -> ExitCode {
+    let _lock = crate::rustdoc::lock_shared_output(&arguments);
     let status = Command::new(&rustdoc).args(arguments).status();
     match status {
         Ok(status) => ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1)),
@@ -1976,6 +2036,11 @@ pub fn run_rustc_shim() -> ExitCode {
     // Cargo captures the wrapper's stderr as compiler output. Keep mbx's own
     // diagnostics out of that stream; the session agent owns their display.
     reserve_stderr_for_compiler();
+    // Before anything reads the arguments: the project's wrapper comes first,
+    // and the call it makes back into this shim is the one that caches.
+    if let Some(wrapper) = wrapper_to_run_inside() {
+        return run_inside_wrapper(wrapper);
+    }
     let mut arguments = std::env::args_os().skip(1);
     let Some(rustc) = arguments.next() else {
         report_shim_error("the rustc shim expected the rustc executable as its first argument");
@@ -2051,6 +2116,65 @@ pub fn run_rustc_shim() -> ExitCode {
         bypassed,
         opaque_workspace_wrapper,
     )
+}
+
+/// The wrapper this shim should run inside, when the session was asked to
+/// cache inside the project's own `rustc-wrapper` (`wrap_existing_wrapper`).
+///
+/// The call the wrapper makes back to this shim carries no
+/// `MBX_PREVIOUS_RUSTC_WRAPPER`, so it finds nothing to run inside and
+/// compiles or restores as an unwrapped shim does.
+fn wrapper_to_run_inside() -> Option<OsString> {
+    std::env::var_os(WRAP_EXISTING_WRAPPER_ENV).filter(|value| value == "1")?;
+    std::env::var_os(PREVIOUS_RUSTC_WRAPPER_ENV).filter(|wrapper| !wrapper.is_empty())
+}
+
+/// Run `<wrapper> <this shim> <arguments>`: Cargo's call with the project's
+/// wrapper in front, so a gate that waits and then runs its first argument
+/// holds its place while the shim behind it restores or compiles.
+fn run_inside_wrapper(wrapper: OsString) -> ExitCode {
+    let mut arguments = std::env::args_os();
+    let Some(shim) = arguments.next() else {
+        report_shim_error("the rustc shim could not tell what its own path is");
+        return ExitCode::from(1);
+    };
+    let mut command = Command::new(wrapper);
+    command.arg(shim).args(arguments);
+    // What tells the next call it is the inner one. The workspace wrapper stays
+    // in place: it is how that call recognizes Cargo's nested argument list.
+    command.env_remove(PREVIOUS_RUSTC_WRAPPER_ENV);
+    command.env(INSIDE_PROJECT_WRAPPER_ENV, "1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+
+        let error = command.exec();
+        report_shim_error(&format!(
+            "the rustc shim failed to run the wrapper: {error}"
+        ));
+        ExitCode::from(1)
+    }
+    #[cfg(windows)]
+    {
+        match command.status() {
+            Ok(status) => {
+                // SAFETY: this process only passes the wrapper's answer on.
+                // ExitProcess keeps Windows exception codes, which stable
+                // Rust's ExitCode cannot carry.
+                unsafe {
+                    windows_sys::Win32::System::Threading::ExitProcess(
+                        status.code().unwrap_or(1) as u32
+                    )
+                }
+            }
+            Err(error) => {
+                report_shim_error(&format!(
+                    "the rustc shim failed to run the wrapper: {error}"
+                ));
+                ExitCode::from(1)
+            }
+        }
+    }
 }
 
 /// Explicit Cargo targets must not affect host build scripts or proc macros.
@@ -2275,7 +2399,7 @@ fn run_transparent_rustc(
     // placeholder name `___` alongside `--print`, and compile nothing.
     let is_query = is_compiler_query(described);
     let (incremental_flag, incremental_state) = bypassed
-        .and_then(|bypass| crate::rustc::bypassed_library_incremental(described, bypass))
+        .and_then(|bypass| crate::rustc::bypassed_library_incremental(&rustc, described, bypass))
         .map_or((None, None), |(flag, state)| (Some(flag), state));
     let demand = crate_name.as_deref().filter(|_| !is_query).map(|name| {
         transparent_compiler_demand(
@@ -2312,6 +2436,7 @@ fn run_transparent_rustc(
     }
     #[cfg(unix)]
     let eligible = permit.is_some()
+        && !inside_project_wrapper()
         && std::env::var_os(PREVIOUS_RUSTC_WRAPPER_ENV).is_none()
         && std::env::var_os(PREVIOUS_RUSTC_WORKSPACE_WRAPPER_ENV).is_none()
         && crate_name
@@ -2342,18 +2467,22 @@ fn run_transparent_rustc(
         // lease lock is close-on-exec, so this process has to outlive the
         // compiler rather than become it.
         let compiler = crate::phase_timing::phase("compiler");
+        let run = crate::scheduler::CompilerRun::start();
         let waited = command.spawn().and_then(|mut child| {
             if let Some(action) = &mut action {
                 action.started();
             }
             child.wait()
         });
+        let run = run.finish();
         drop(compiler);
         match waited {
             Ok(status) => {
+                let own_permit = permit.is_some();
                 drop(permit);
                 if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_memory(demand, &status);
+                    crate::scheduler::record_compiler_cpu(demand, &status, run, own_permit);
                 }
                 if let Some(objects) = objects {
                     objects.remove_superseded(&status);
@@ -2394,6 +2523,8 @@ fn run_transparent_rustc(
         drop(compiler);
         match waited {
             Ok((exit_code, status)) => {
+                // Windows reports no CPU time of reaped children, so there is
+                // no core count to learn here.
                 drop(permit);
                 if let Some(demand) = &demand {
                     crate::scheduler::record_compiler_memory(demand, &status);
@@ -2730,6 +2861,12 @@ pub(crate) fn share_out_dir_requested() -> bool {
 pub(crate) fn share_workspace_root_requested() -> bool {
     std::env::var_os(SHARE_WORKSPACE_ROOT_ENV)
         .is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// Whether this shim was started by the project's own `rustc-wrapper` (see
+/// `wrap_existing_wrapper`), so a compilation stays on this machine.
+pub(crate) fn inside_project_wrapper() -> bool {
+    std::env::var_os(INSIDE_PROJECT_WRAPPER_ENV).is_some_and(|value| value == "1")
 }
 
 /// Whether the shim forwards the compiler's output as it arrives. Unlike the

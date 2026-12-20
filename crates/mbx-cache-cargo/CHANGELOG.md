@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.30](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.29...mbx-cache-cargo-v0.3.30) - 2026-12-19
+
+### Other
+
+- updated the following local packages: mbx-cache-core
+
+## [0.3.29](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.28...mbx-cache-cargo-v0.3.29) - 2026-12-18
+
+### Added
+
+- *(cache)* store the remote cache in an OCI registry ([#1206](https://github.com/jdx/mr-boxington/pull/1206))
+
+### Fixed
+
+- *(gc)* remove lookup records and build receipts of deleted workspaces ([#1218](https://github.com/jdx/mr-boxington/pull/1218))
+
+## [0.3.28](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.27...mbx-cache-cargo-v0.3.28) - 2026-12-16
+
+### Other
+
+- updated the following local packages: mbx-cache-core
+
 ## [0.3.27](https://github.com/jdx/mr-boxington/compare/mbx-cache-cargo-v0.3.26...mbx-cache-cargo-v0.3.27) - 2026-12-14
 
 ### Fixed

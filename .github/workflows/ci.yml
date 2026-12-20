@@ -17,8 +17,9 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # Share one bootstrap build and tool setup for the host Linux checks.
-  linux:
+  # Lint, policy, and documentation checks. They share no state with the Linux
+  # tests below, so the two jobs run side by side instead of one after the other.
+  lint:
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
     timeout-minutes: 20
     steps:
@@ -27,7 +28,7 @@ jobs:
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
-      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           minimum_release_age: 0s
       - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
@@ -39,9 +40,9 @@ jobs:
           rustup target add wasm32-unknown-unknown
       - name: Run hk checks
         run: hk check --all
-        # online jactionlint checks (impostor commits, known-vulnerable actions, ...) run in CI only
+        # online arbitre checks (impostor commits, known-vulnerable actions, ...) run in CI only
         env:
-          JACTIONLINT_ONLINE: 1
+          ARBITRE_ONLINE: 1
           GITHUB_TOKEN: ${{ github.token }}
       - name: Test benchmark driver
         run: python3 -m unittest discover -s benchmarks -p 'test_*.py'
@@ -63,7 +64,8 @@ jobs:
           deps_changed=true
           if [ "$EVENT_NAME" = "pull_request" ]; then
             deps_changed=false
-            if git diff --name-only "$BASE_SHA...$HEAD_SHA" | grep -qE '(^|/)(Cargo\.lock|Cargo\.toml|deny\.toml)$'; then
+            changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA")
+            if grep -qE '(^|/)(Cargo\.lock|Cargo\.toml|deny\.toml)$' <<<"$changed"; then
               deps_changed=true
             fi
           fi
@@ -73,10 +75,33 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories
-      - name: Run lint, build, tests, and documentation checks
+      - name: Run lint and documentation checks
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: mise run ci
+        run: |
+          mise run lint ::: check:docs ::: check:links
+
+  # Build and test on the host Linux target; musl, macOS, and Windows follow below.
+  linux:
+    runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          minimum_release_age: 0s
+      - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+        with:
+          cache: rust
+      - name: Install Rust test target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Run build and tests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: mise run test
 
   test:
     strategy:
@@ -88,17 +113,15 @@ jobs:
           - os: windows-latest
             runner: windows-latest
           # Every Linux binary a release ships is musl, while the Linux job
-          # above builds gnu. Without these, the shipped configuration would
+          # above builds gnu. Without this, the shipped configuration would
           # reach users having only ever run `--version`. File locks, unix sockets,
           # and the reflink ioctls are where a musl-only divergence would hide.
-          # Both release architectures have a native runner, so a static musl
-          # binary needs no emulation to build or run its own test suite.
+          # Only x86_64 runs here: the aarch64 musl job took about 20 minutes
+          # against 5 for x86_64 and set the length of the whole workflow, and
+          # macOS arm64 already covers the aarch64 code paths.
           - os: ubuntu-latest
             runner: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
             target: x86_64-unknown-linux-musl
-          - os: ubuntu-24.04-arm
-            runner: namespace-profile-endev-linux-arm64;overrides.cache-tag=cache
-            target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -117,7 +140,7 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - if: runner.os != 'Windows'
-        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           minimum_release_age: 0s
       - if: matrix.os != 'windows-latest'
@@ -158,12 +181,6 @@ jobs:
           target_flags=()
           [[ -n "$TARGET" ]] && target_flags+=(--target "$TARGET")
           ./target/mbx-bootstrap/mbx${{ runner.os == 'Windows' && '.exe' || '' }} test --workspace "${target_flags[@]}"
-      # The Linux job lints with a different Rust and compiles out the
-      # `#[cfg(windows)]` code, so Windows-only lints surface only here.
-      - name: Lint on Windows
-        if: runner.os == 'Windows'
-        shell: bash
-        run: ./target/mbx-bootstrap/mbx.exe clippy --workspace --all-features --all-targets -- -D warnings
       - name: Run Bats behavioral tests
         if: runner.os != 'Windows'
         env:
@@ -171,10 +188,26 @@ jobs:
           # mise installs mbx from GitHub during the setup tests; anonymous
           # requests share the runner's 60-per-hour rate limit.
           MISE_GITHUB_TOKEN: ${{ github.token }}
-        run: test/bats/bin/bats test
+        run: test/bats/bin/bats --jobs 4 --parallel-binary-name rush test
       - name: Windows end-to-end tests
         if: runner.os == 'Windows'
         run: pwsh e2e-win/run.ps1
+
+  # The Linux lint job uses a different Rust and compiles out the
+  # `#[cfg(windows)]` code, so Windows-only lints surface only here. It is its
+  # own job so it runs beside the Windows tests rather than after them.
+  lint-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   compatibility:
     runs-on: namespace-profile-endev-linux-amd64;overrides.cache-tag=cache
@@ -259,6 +292,8 @@ jobs:
     needs:
       - compatibility
       - fuzz
+      - lint
+      - lint-windows
       - linux
       - nightly
       - test
@@ -271,6 +306,8 @@ jobs:
       - name: Check job results
         if: |
           needs.fuzz.result != 'success' ||
+          needs.lint.result != 'success' ||
+          needs.lint-windows.result != 'success' ||
           needs.linux.result != 'success' ||
           needs.compatibility.result != 'success' ||
           needs.nightly.result != 'success' ||

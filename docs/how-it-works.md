@@ -141,12 +141,27 @@ content validation. If an entry cannot be validated, mbx hashes the file again.
 
 Cargo invokes rustdoc through a separate shim. Each documentation action keys
 the rustdoc version and arguments, the package source tree, explicit compiler
-artifacts, and Cargo's compile-time environment. In mergeable-output mode,
+artifacts, and Cargo's package variables. Like the [rustc adapter](#prediction-and-dep-info),
+it adds only the other variables and files that rustdoc reports reading, such as
+`env!`, `option_env!`, and build-script output pulled in with `include!`. The
+stored action records these values as digests. A
+procedural macro that reads a variable with `std::env::var` without tracking it
+does not add it to the key, so changing only that variable can restore the
+earlier documentation.
+
+In mergeable-output mode,
 rustdoc separates deterministic per-crate pages from files, such as the search
 index, that combine every documented crate. mbx caches the per-crate pages
 with the crate's merge metadata. After restoring them, it runs rustdoc's
 inexpensive finalization step, so cached dependency documentation remains
-composable and the shared indexes do not depend on restore order.
+composable and the shared indexes do not depend on restore order. One run covers
+every crate installed before it started, so crates that finish while it is
+running share the next one instead of each running their own.
+
+A crate that cannot be cached, such as one whose source tree contains a
+symbolic link, still writes its own per-crate metadata, so it stays in the shared
+indexes. Its pages are rendered straight into the output and are not stored. The exception is an invocation that picks its own merge or
+output mode: rustdoc runs exactly as Cargo asked, and finalization waits for it.
 
 ## Output restoration
 
@@ -169,7 +184,8 @@ first of these methods that works:
    by path are linked: `.rlib` and `.rmeta` files, proc macros, build scripts,
    and test and bench harnesses.
 3. **Copy.** mbx copies the bytes when `restore_hardlink` is off, when it can
-   neither clone nor link, when the output is a binary, an example, a
+   neither clone nor link, when another target directory already holds the
+   store object, when the output is a binary, an example, a
    `harness = false` test or bench, or a `cdylib`, `dylib`, or `staticlib`
    library, which a job may strip, patch, or sign in place, and when the
    output needs a mode the store object cannot carry (see
@@ -183,7 +199,7 @@ reaches the store.
 
 Most Linux CI runners and many Linux developer machines use ext4, which has no
 clone support at all, so on those machines linking is what keeps a warm
-restore from writing every cached byte. Windows never hard links a restored
+restore into a single target directory from writing every cached byte. Windows never hard links a restored
 output: a read-only file there cannot be deleted until its attribute is
 cleared, and the store object relies on staying read-only. Without ReFS
 cloning, restores on Windows copy whatever `restore_hardlink` says.
@@ -194,19 +210,24 @@ handled. `MBX_STATS_REPORT` includes the same values as
 `reflinked_output_files`, `reflinked_output_bytes`, `hardlinked_output_files`,
 `hardlinked_output_bytes`, `copied_output_files`, and `copied_output_bytes`.
 An output whose destination already holds the same bytes stays where it is;
-mbx refreshes the modification time of a Rust output kept this way. The
+mbx refreshes the modification time of a Rust output kept this way, unless the
+file is also linked into another target directory, in which case it replaces
+it. The
 summary counts it as `already in place`, and the report as
 `reused_output_files` and `reused_output_bytes`.
 
 `mbx doctor` reports which method (reflink, hard link, or copy) restores to a
-given target directory will use. On Windows, a hard link in that report means
-a copy, since restores there never hard link.
+given target directory will use. On Windows, restores never hard link, so
+where cloning fails the report warns that every restored byte is copied.
 
 ### Hard-linked outputs
 
 A hard link is another name for the store object rather than a copy of it, so
 it shares that object's mode and modification time with every other path
-linked to it. mbx makes the object read-only before linking to it, so the
+linked to it. A restore sets the modification time to now, which Cargo in
+another target directory holding the same file would read as a rebuild, so mbx
+links a cached file into one target directory at a time and copies it into any
+other. mbx makes the object read-only before linking to it, so the
 filesystem refuses a compiler that would overwrite a restored output instead
 of letting it rewrite bytes every other checkout shares. mbx unlinks such an
 output before it runs a real compiler, so rebuilding through mbx

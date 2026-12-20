@@ -883,9 +883,13 @@ fn build(project: &Path, store: &Path, report: &Path) -> serde_json::Value {
 }
 
 fn document(project: &Path, store: &Path, report: &Path) -> serde_json::Value {
+    document_with(project, store, report, &["doc", "--offline", "--no-deps"])
+}
+
+fn document_with(project: &Path, store: &Path, report: &Path, args: &[&str]) -> serde_json::Value {
     let output = mbx_command()
         .current_dir(project)
-        .args(["doc", "--offline", "--no-deps"])
+        .args(args)
         .env("MBX_CACHE_DIR", store)
         .env("MBX_STATS_REPORT", report)
         .env("MBX_GC_AUTO", "0")
@@ -1273,6 +1277,197 @@ fn rustdoc_pages_restore_and_rebuild_the_shared_index() {
     let changed_page =
         std::fs::read_to_string(changed.path().join("target/doc/base/index.html")).unwrap();
     assert!(changed_page.contains("changed workspace documentation"));
+}
+
+#[test]
+fn proc_macro_documentation_is_cached_and_listed_in_the_shared_index() {
+    let store = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    for project in [first.path(), second.path()] {
+        write_dependent_project(project);
+        std::fs::write(
+            project.join("base/Cargo.toml"),
+            "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("base/src/lib.rs"), "//! A macro crate.\n").unwrap();
+        // Unrelated crates, so nothing is compiled and every count below is a
+        // documentation run.
+        std::fs::write(
+            project.join("above/Cargo.toml"),
+            "[package]\nname = \"above\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("above/src/lib.rs"), "pub fn value() {}\n").unwrap();
+        generate_lockfile(project);
+    }
+
+    let cold = document(
+        first.path(),
+        store.path(),
+        &reports.path().join("cold-doc.json"),
+    );
+    assert_eq!(count(&cold, "misses"), 2, "{cold}");
+    let warm = document(
+        second.path(),
+        store.path(),
+        &reports.path().join("warm-doc.json"),
+    );
+
+    assert_eq!(
+        count(&warm, "hits"),
+        2,
+        "both crates should restore: {warm}"
+    );
+    assert_eq!(count(&warm, "misses"), 0, "{warm}");
+    assert!(
+        warm["bypasses"].get("rustdoc").is_none(),
+        "a proc-macro crate should be cached: {warm}"
+    );
+    let index = std::fs::read_to_string(second.path().join("target/doc/crates.js")).unwrap();
+    assert!(
+        index.contains("base") && index.contains("above"),
+        "the finalized index should name both crates"
+    );
+}
+
+#[test]
+fn documentation_arguments_in_a_response_file_are_cached_by_their_contents() {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    // Outside the project, so only the arguments can carry it into the key.
+    let flags = tempfile::tempdir().unwrap();
+    let response_file = flags.path().join("flags");
+    for name in ["first", "second"] {
+        std::fs::write(&response_file, format!("--cfg\n{name}\n")).unwrap();
+        // A project of its own, so Cargo has nothing it considers fresh.
+        let project = tempfile::tempdir().unwrap();
+        write_project(project.path());
+        std::fs::write(
+            project.path().join("src/lib.rs"),
+            "#[cfg(first)]\npub fn first() {}\n#[cfg(second)]\npub fn second() {}\n",
+        )
+        .unwrap();
+        let report = reports.path().join(format!("{name}.json"));
+        let output = mbx_command()
+            .current_dir(project.path())
+            .args(["doc", "--offline", "--no-deps"])
+            .env("MBX_CACHE_DIR", store.path())
+            .env("MBX_STATS_REPORT", &report)
+            .env("MBX_GC_AUTO", "0")
+            // Encoded, so a space in the path cannot split the argument.
+            .env(
+                "CARGO_ENCODED_RUSTDOCFLAGS",
+                format!("@{}", response_file.display()),
+            )
+            .env_remove("RUSTDOCFLAGS")
+            .env_remove("MBX_SOCKET")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .expect("mbx should run");
+        assert!(
+            output.status.success(),
+            "documentation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stats: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        assert!(stats["bypasses"].get("rustdoc").is_none(), "{stats}");
+        let pages = std::fs::read_dir(project.path().join("target/doc"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.join(format!("fn.{name}.html")).is_file());
+        assert!(pages.is_some(), "the {name} function should be documented");
+    }
+}
+
+#[test]
+fn a_literal_at_value_in_a_response_file_survives_finalize() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let flags = tempfile::tempdir().unwrap();
+    let response_file = flags.path().join("flags");
+    write_project(project.path());
+    // A file whose name begins with `@`, which only a response file can name.
+    std::fs::write(project.path().join("@header.html"), "<meta name=\"at\">").unwrap();
+    std::fs::write(&response_file, "--html-in-header\n@header.html\n").unwrap();
+    let report = reports.path().join("doc.json");
+    let output = mbx_command()
+        .current_dir(project.path())
+        .args(["doc", "--offline", "--no-deps"])
+        .env("MBX_CACHE_DIR", store.path())
+        .env("MBX_STATS_REPORT", &report)
+        .env("MBX_GC_AUTO", "0")
+        .env(
+            "CARGO_ENCODED_RUSTDOCFLAGS",
+            format!("@{}", response_file.display()),
+        )
+        .env_remove("RUSTDOCFLAGS")
+        .env_remove("MBX_SOCKET")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .expect("mbx should run");
+
+    assert!(
+        output.status.success(),
+        "documentation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stats: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert!(stats["bypasses"].get("rustdoc").is_none(), "{stats}");
+    assert_eq!(count(&stats, "misses"), 1, "{stats}");
+}
+
+#[cfg(unix)]
+#[test]
+fn documentation_the_cache_cannot_serve_is_still_finalized_from_parts() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_dependent_project(project.path());
+    std::fs::write(
+        project.path().join("above/src/lib.rs"),
+        "//! See [base::value].\npub fn doubled() -> u32 { base::value() * 2 }\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("README.md", project.path().join("LINKED.md")).unwrap();
+
+    // With dependencies, so Cargo documents `base` before `above` looks for its
+    // pages. `--no-deps` leaves the two unordered.
+    let stats = document_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("doc.json"),
+        &["doc", "--offline"],
+    );
+
+    assert_eq!(stats["bypasses"]["rustdoc"], 2, "{stats}");
+    let page = std::fs::read_to_string(project.path().join("target/doc/above/index.html")).unwrap();
+    assert!(
+        page.contains("base/fn.value.html"),
+        "the dependency's pages should be linked to"
+    );
+    for name in ["base", "above"] {
+        let part = format!("target/.mbx-rustdoc-parts/{name}/{name}.json");
+        assert!(
+            project.path().join(&part).is_file(),
+            "{part} should be there for the next finalize"
+        );
+    }
+    let index = std::fs::read_to_string(project.path().join("target/doc/crates.js")).unwrap();
+    assert!(
+        index.contains("base") && index.contains("above"),
+        "the finalized index should name both crates"
+    );
 }
 
 #[cfg(unix)]
@@ -2022,11 +2217,46 @@ fn incremental_checkouts(cache: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
+/// Whether the compiler Cargo would pick for the fixtures is 1.100 stable or
+/// beta, or newer: the first to build each incremental session from scratch.
+fn host_rustc_builds_sessions_from_scratch() -> bool {
+    // Cargo's order: `RUSTC`, then `CARGO_BUILD_RUSTC`, then `rustc`.
+    // A toolchain's Cargo comes with its own rustc, which mbx then selects,
+    // unless `RUSTUP_TOOLCHAIN` names one: the `rustc` proxy follows that.
+    let beside_cargo = std::env::var_os("CARGO")
+        .filter(|_| std::env::var_os("RUSTUP_TOOLCHAIN").is_none())
+        .map(PathBuf::from)
+        .and_then(|cargo| {
+            let rustc = cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+            rustc.is_file().then(|| rustc.into_os_string())
+        });
+    let compiler = std::env::var_os("RUSTC")
+        .or_else(|| std::env::var_os("CARGO_BUILD_RUSTC"))
+        .or(beside_cargo)
+        .unwrap_or_else(|| "rustc".into());
+    let output = Command::new(compiler).arg("-vV").output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let release = text
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .unwrap();
+    let (numbers, channel) = release.split_once('-').unwrap_or((release, ""));
+    let mut parts = numbers.split('.').map(|part| part.parse::<u64>().unwrap());
+    let (major, minor) = (parts.next().unwrap(), parts.next().unwrap());
+    match (major, minor) {
+        (1, 100) => channel.is_empty() || channel.starts_with("beta"),
+        (1, minor) => minor > 100,
+        (major, _) => major > 1,
+    }
+}
+
 #[test]
 fn local_thin_lto_links_without_mbx_incremental() {
-    // With local ThinLTO, rustc rewrites a finished session's files in place,
-    // so an interrupted build can leave state whose rlibs do not link. mbx must
-    // not add incremental state to such profiles, and they must still link.
+    // Before rustc 1.100, local ThinLTO rewrote a finished session's files in
+    // place, so an interrupted build could leave state whose rlibs do not link.
+    // mbx must not add incremental state to such profiles there. Every
+    // compiler must still link them.
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     for mode in ["MBX_LEARNED_INCREMENTAL", "MBX_EAGER_INCREMENTAL"] {
         let store = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
@@ -2054,7 +2284,9 @@ fn local_thin_lto_links_without_mbx_incremental() {
                 &reports.path().join(format!("{revision}.json")),
                 &[(mode, "1")],
             );
-            assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+            if !fresh_sessions {
+                assert_eq!(compiled_incrementally(&stats), 0, "{stats}\n{stderr}");
+            }
             let output = Command::new(
                 project
                     .path()
@@ -2474,12 +2706,15 @@ fn a_changed_build_script_environment_value_counts_as_an_edit() {
 
 #[test]
 fn learned_incremental_skips_local_thin_lto_and_keeps_safe_profiles() {
+    // rustc 1.100 builds each session from scratch, which lifts the refusal at
+    // opt-level 1 only.
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     let store = tempfile::tempdir().unwrap();
     let reports = tempfile::tempdir().unwrap();
 
     for (label, level, extra, expected) in [
         ("dev0", "0", "", true),
-        ("dev1", "1", "", false),
+        ("dev1", "1", "", fresh_sessions),
         ("dev1off", "1", "lto = \"off\"\n", true),
         ("dev1cgu", "1", "codegen-units = 1\n", true),
     ] {
@@ -2572,12 +2807,13 @@ fn eager_incremental_skips_optimized_compiles() {
 
 #[test]
 fn response_file_profiles_follow_incremental_safety_gates() {
+    let fresh_sessions = host_rustc_builds_sessions_from_scratch();
     for (mode, level, expected) in [
         ("MBX_LEARNED_INCREMENTAL", "0", true),
-        ("MBX_LEARNED_INCREMENTAL", "1", false),
+        ("MBX_LEARNED_INCREMENTAL", "1", fresh_sessions),
         ("MBX_LEARNED_INCREMENTAL", "3", false),
         ("MBX_EAGER_INCREMENTAL", "0", true),
-        ("MBX_EAGER_INCREMENTAL", "1", false),
+        ("MBX_EAGER_INCREMENTAL", "1", fresh_sessions),
         ("MBX_EAGER_INCREMENTAL", "3", false),
     ] {
         let store = tempfile::tempdir().unwrap();
@@ -5811,6 +6047,82 @@ fn changed_declared_environment_executes_build_script_again() {
     );
 }
 
+/// A script may watch a token or a database URL, and the action descriptor is
+/// a blob that a shared cache receives, so it must name values by digest only.
+#[test]
+fn build_script_environment_values_are_not_stored_in_the_cache() {
+    const DECLARED: [&str; 2] = ["declared-canary-7f3a9", "declared-canary-02c4e"];
+    const PACKAGE: &str = "package-canary-5d1e8";
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let checkouts = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    // Which value each checkout builds with, the last repeating the first.
+    let values = [DECLARED[0], DECLARED[1], DECLARED[0]];
+    for (index, (checkout, value)) in checkouts.iter().zip(values).enumerate() {
+        write_execution_cached_project(checkout.path(), true);
+        let manifest = checkout.path().join("Cargo.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str(&format!("description = \"{PACKAGE}\"\n"));
+        std::fs::write(manifest, text).unwrap();
+        build_with(
+            checkout.path(),
+            store.path(),
+            &reports.path().join(format!("{index}.json")),
+            &[("EXECUTION_CACHE_MODE", value)],
+        );
+    }
+    let ran = checkouts
+        .each_ref()
+        .map(|checkout| checkout.path().join("runs").exists());
+    assert_eq!(
+        ran,
+        [true, true, false],
+        "a changed value should run the script, and a repeated one should not"
+    );
+
+    let mut descriptors = Vec::new();
+    for path in find_files(&store.path().join("actions"), |_| true) {
+        let bytes = std::fs::read(&path).unwrap();
+        for canary in DECLARED.into_iter().chain([PACKAGE]) {
+            assert!(
+                !bytes
+                    .windows(canary.len())
+                    .any(|window| window == canary.as_bytes()),
+                "{canary} was stored in {}",
+                path.display()
+            );
+        }
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && value["kind"] == "build-script"
+            && value.get("cargo_environment").is_some()
+        {
+            descriptors.push(value);
+        }
+    }
+    assert_eq!(descriptors.len(), 2, "one descriptor for each value");
+    for descriptor in &descriptors {
+        for value in [
+            &descriptor["environment"]["EXECUTION_CACHE_MODE"],
+            &descriptor["cargo_environment"]["CARGO_PKG_DESCRIPTION"],
+        ] {
+            assert_eq!(value.as_str().map(str::len), Some(64), "{descriptor}");
+        }
+    }
+
+    let output = mbx_command()
+        .current_dir(checkouts[2].path())
+        .env("MBX_CACHE_DIR", store.path())
+        .args(["explain", "--last"])
+        .output()
+        .unwrap();
+    let explained = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{explained}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn build_script_without_declared_inputs_uses_the_package_tree() {
     let store = tempfile::tempdir().unwrap();
@@ -5982,6 +6294,88 @@ fn a_second_build_of_an_out_dir_reader_compiles_nothing() {
         0,
         "{again}"
     );
+}
+
+/// `env!` may read a token. The action descriptor and the dep-info are stored
+/// beside the result, and a shared cache receives both, so neither may hold the
+/// value. A restored dep-info has to hold it again, or Cargo would rebuild.
+#[test]
+fn environment_values_are_kept_out_of_descriptors_and_dep_info() {
+    const SECRET: [&str; 2] = ["environment-canary-7f3a9", "environment-canary-02c4e"];
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let checkouts = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    for checkout in &checkouts {
+        write_project(checkout.path());
+        std::fs::write(
+            checkout.path().join("src/lib.rs"),
+            "pub fn length() -> usize { env!(\"MBX_TEST_SECRET\").len() }\n",
+        )
+        .unwrap();
+    }
+    let build = |checkout: &Path, value: &str, report: &str| {
+        cargo_with(
+            checkout,
+            store.path(),
+            &reports.path().join(report),
+            &["build", "--release", "--offline"],
+            &[("MBX_TEST_SECRET", value), ("MBX_SHARED_INCREMENTAL", "0")],
+        )
+        .0
+    };
+    let dep_info_has = |checkout: &Path, value: &str| {
+        let record = format!("# env-dep:MBX_TEST_SECRET={value}\n");
+        let dep_info = find_files(&checkout.join("target"), |path| {
+            path.extension().is_some_and(|extension| extension == "d")
+        });
+        dep_info
+            .iter()
+            .any(|path| std::fs::read_to_string(path).unwrap().contains(&record))
+    };
+
+    build(checkouts[0].path(), SECRET[0], "first.json");
+    let restored = build(checkouts[1].path(), SECRET[0], "restored.json");
+    assert_eq!(restored["hits"].as_u64(), Some(1), "{restored}");
+    assert!(dep_info_has(checkouts[1].path(), SECRET[0]));
+    let fresh = build(checkouts[1].path(), SECRET[0], "fresh.json");
+    assert_eq!(
+        (fresh["hits"].as_u64(), fresh["misses"].as_u64()),
+        (Some(0), Some(0)),
+        "Cargo should read the restored dep-info as up to date: {fresh}"
+    );
+
+    let changed = build(checkouts[0].path(), SECRET[1], "changed.json");
+    assert_eq!(changed["hits"].as_u64(), Some(0), "{changed}");
+    let output = mbx_command()
+        .current_dir(checkouts[0].path())
+        .env("MBX_CACHE_DIR", store.path())
+        .args(["explain", "--last"])
+        .output()
+        .unwrap();
+    let explained = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        explained.contains("environment MBX_TEST_SECRET"),
+        "{explained}"
+    );
+    assert!(!explained.contains("canary"), "{explained}");
+
+    // The compiled library holds the value, so only text is held to this.
+    let mut descriptors = 0;
+    let mut dep_info = 0;
+    for path in find_files(&store.path().join("actions"), |_| true) {
+        let Ok(text) = String::from_utf8(std::fs::read(&path).unwrap()) else {
+            continue;
+        };
+        assert!(
+            !text.contains("canary"),
+            "a value was stored in {}: {text}",
+            path.display()
+        );
+        descriptors += usize::from(text.contains("\"MBX_TEST_SECRET\":\""));
+        dep_info += usize::from(text.contains("# env-dep:MBX_TEST_SECRET="));
+    }
+    // With the value removed, the two dep-info files are one blob.
+    assert_eq!((descriptors, dep_info), (2, 1));
 }
 
 fn write_generated_project(directory: &Path, generated: Generated) {
@@ -6885,6 +7279,81 @@ fn a_low_disk_floor_starts_collection_before_the_build_ends() {
         "the build failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// A dozen builds at once can outgrow every budget inside one `gc.interval`.
+/// Once the disk has lost more than `gc.max_growth_size` since the last
+/// collection, the next build sweeps without waiting the hour out.
+#[test]
+fn a_disk_that_lost_more_than_the_growth_limit_is_swept_before_the_interval() {
+    let store = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let environment = [
+        ("MBX_GC_AUTO", "1"),
+        // Something to evict, so the first sweep leaves a report to wait for.
+        ("MBX_GC_MAX_SIZE", "1"),
+        ("MBX_GC_INTERVAL", "1h"),
+        ("MBX_GC_MIN_FREE_SIZE", "none"),
+        ("MBX_GC_MAX_GROWTH_SIZE", "1GiB"),
+    ];
+    let stamp = store.path().join("actions/gc/v1/last-sweep");
+    let record = store.path().join("actions/gc/v1/last-sweep-free");
+    let recorded_free = || {
+        std::fs::read_to_string(&record)
+            .ok()
+            .and_then(|record| record.split_whitespace().next()?.parse::<u64>().ok())
+    };
+
+    // Nothing has swept this store, so its first build is due a sweep.
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("cold.json"),
+        &environment,
+    );
+    wait_for_sweep_report(store.path());
+    assert!(
+        recorded_free().is_some(),
+        "the sweep should record what the disk had free when it finished"
+    );
+
+    // As if that sweep finished ten minutes ago, inside the hour and past the
+    // five-minute floor, on a disk that had far more free than any disk has.
+    let swept = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stamp)
+        .unwrap()
+        .set_modified(swept)
+        .unwrap();
+    std::fs::write(
+        &record,
+        format!("{:>20} {:>20} {:>64}\n", u64::MAX, "-", "-"),
+    )
+    .unwrap();
+
+    build_with(
+        project.path(),
+        store.path(),
+        &reports.path().join("warm.json"),
+        &environment,
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let stamped = || std::fs::metadata(&stamp).unwrap().modified().unwrap();
+    while stamped() <= swept + std::time::Duration::from_secs(300)
+        || recorded_free() == Some(u64::MAX)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "growth past the limit should start a sweep inside the interval; its log says: {}",
+            std::fs::read_to_string(store.path().join("actions/gc/v1/sweep.log"))
+                .unwrap_or_default()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// Wait for the collector a build started to leave its report.
@@ -11144,4 +11613,286 @@ fn a_dependent_hits_across_proc_macro_builds_that_differ_by_bytes() {
 
     assert_eq!(count(&stats, "misses"), 0, "{stats}");
     assert_eq!(count(&stats, "hits"), 1, "{stats}");
+}
+
+/// A binary whose build script asks the MSVC linker to export symbols is
+/// cached with the import library and export file `link.exe` writes beside it,
+/// and a second checkout restores all three.
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn an_msvc_executable_with_exports_is_restored_with_its_side_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let mut programs = Vec::new();
+    for checkout in ["first", "second"] {
+        let project = directory.path().join(checkout);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"viewer\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("build.rs"),
+            "fn main() {\n    println!(\"cargo:rustc-link-arg-bin=viewer=/EXPORT:NvOptimusEnablement,DATA\");\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("src/main.rs"),
+            "#[unsafe(no_mangle)]\npub static NvOptimusEnablement: u32 = 1;\nfn main() {\n    println!(\"{}\", NvOptimusEnablement);\n}\n",
+        )
+        .unwrap();
+        generate_lockfile(&project);
+        let targets = project.join("target");
+        let (stats, stderr) = cargo_with(
+            &project,
+            &cache,
+            &directory.path().join(format!("{checkout}.json")),
+            &["build", "--offline"],
+            &[("CARGO_TARGET_DIR", targets.to_str().unwrap())],
+        );
+        // The link itself must be modeled in both checkouts: a bypass counts as
+        // neither a hit nor a miss, so the counts below cannot show it.
+        assert!(
+            stats["bypasses"].get("unmodeled-link-argument").is_none(),
+            "{checkout}: the export link bypassed the cache: {stats}"
+        );
+        if checkout == "second" {
+            assert!(
+                count(&stats, "hits") > 0 && count(&stats, "misses") == 0,
+                "the second checkout was not answered from the cache: {stats}"
+            );
+        }
+        // `link.exe` writes both next to the program, and a restore must too.
+        for extension in ["exe", "lib", "exp"] {
+            let found = find_files(&targets, |path| {
+                file_name_is(path, |name| {
+                    name.starts_with("viewer") && name.ends_with(&format!(".{extension}"))
+                })
+            });
+            assert!(
+                !found.is_empty(),
+                "{checkout}: no viewer .{extension} under {}: {stderr}",
+                targets.display()
+            );
+        }
+        programs.push(find_files(&targets, |path| {
+            file_name_is(path, |name| name == "viewer.exe")
+        }));
+    }
+    for program in programs.iter().flatten() {
+        let output = Command::new(program).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
+    }
+}
+
+/// A binary whose build script compiles an icon or version block with `rc.exe`
+/// and hands the `.res` to the linker is cached: a second checkout hits, and
+/// a changed resource links again and lands in the program.
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn an_msvc_executable_linking_a_build_script_resource_is_keyed_by_its_content() {
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    for (checkout, marker) in [("first", "AAAA"), ("second", "AAAA"), ("third", "BBBB")] {
+        let project = directory.path().join(checkout);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"viewer\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+        )
+        .unwrap();
+        // The empty entry every `.res` starts with, then one RCDATA resource
+        // holding the marker, written the way `rc.exe` lays it out.
+        std::fs::write(
+            project.join("build.rs"),
+            format!(
+                r#"fn main() {{
+    let mut bytes = vec![0u8, 0, 0, 0, 0x20, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0, 0];
+    bytes.extend_from_slice(&[0u8; 16]);
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&0x20u32.to_le_bytes());
+    bytes.extend_from_slice(&[0xFF, 0xFF, 10, 0, 0xFF, 0xFF, 1, 0]);
+    bytes.extend_from_slice(&[0u8; 4]);
+    bytes.extend_from_slice(&0x30u16.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 10]);
+    bytes.extend_from_slice(b"{marker}");
+    let path = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("viewer_res.res");
+    std::fs::write(&path, bytes).unwrap();
+    println!("cargo:rustc-link-arg-bin=viewer={{}}", path.display());
+}}
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("src/main.rs"),
+            "fn main() {\n    println!(\"ok\");\n}\n",
+        )
+        .unwrap();
+        generate_lockfile(&project);
+        let targets = project.join("target");
+        let (stats, stderr) = cargo_with(
+            &project,
+            &cache,
+            &directory.path().join(format!("{checkout}.json")),
+            &["build", "--offline"],
+            &[("CARGO_TARGET_DIR", targets.to_str().unwrap())],
+        );
+        assert!(
+            stats["bypasses"].get("unmodeled-link-argument").is_none(),
+            "{checkout}: the resource link bypassed the cache: {stats}\n{stderr}"
+        );
+        if checkout == "second" {
+            assert!(
+                count(&stats, "hits") > 0
+                    && count(&stats, "misses") == 0
+                    && count(&stats, "unconsulted") == 0,
+                "the second checkout was not answered from the cache: {stats}"
+            );
+        } else if checkout == "third" {
+            assert!(count(&stats, "misses") > 0, "{stats}");
+        }
+        let programs = find_files(&targets, |path| {
+            file_name_is(path, |name| name == "viewer.exe")
+        });
+        assert!(!programs.is_empty(), "{checkout}: no viewer.exe");
+        let bytes = std::fs::read(&programs[0]).unwrap();
+        let holds = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
+        assert!(
+            holds(marker.as_bytes()),
+            "{checkout}: its resource is missing"
+        );
+        assert!(
+            !holds(if marker == "AAAA" { b"BBBB" } else { b"AAAA" }),
+            "{checkout}: another checkout's resource"
+        );
+    }
+}
+
+/// Two clones of one commit whose `ver` library's build script watches the
+/// checkout's reflog, which every clone writes for itself. Returns the second
+/// clone's statistics after the first has filled the shared cache.
+fn build_two_clones_watching_the_reflog(ver_takes_an_extern: bool) -> serde_json::Value {
+    let store = tempfile::tempdir().unwrap();
+    let reports = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let origin = root.path().join("origin");
+    std::fs::create_dir_all(origin.join("ver/src")).unwrap();
+    std::fs::create_dir_all(origin.join("app/src")).unwrap();
+    std::fs::create_dir_all(origin.join("helper/src")).unwrap();
+    std::fs::write(
+        origin.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ver\", \"app\", \"helper\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    let manifest = |name: &str, dependencies: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dependencies}"
+        )
+    };
+    let helper_dependency = if ver_takes_an_extern {
+        "helper = { path = \"../helper\" }\n"
+    } else {
+        ""
+    };
+    std::fs::write(
+        origin.join("ver/Cargo.toml"),
+        manifest("ver", helper_dependency),
+    )
+    .unwrap();
+    std::fs::write(origin.join("helper/Cargo.toml"), manifest("helper", "")).unwrap();
+    std::fs::write(origin.join("helper/src/lib.rs"), "pub fn help() {}\n").unwrap();
+    std::fs::write(
+        origin.join("app/Cargo.toml"),
+        manifest("app", "ver = { path = \"../ver\" }\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join("ver/build.rs"),
+        r#"fn main() {
+    let root = std::path::Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    println!("cargo:rerun-if-changed={}/.git/HEAD", root.display());
+    println!("cargo:rerun-if-changed={}/.git/logs/HEAD", root.display());
+    println!("cargo:rustc-env=VERSION=1.0.0");
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join("ver/src/lib.rs"),
+        "pub fn version() -> &'static str { env!(\"VERSION\") }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        origin.join("app/src/lib.rs"),
+        "pub fn show() -> &'static str { ver::version() }\n",
+    )
+    .unwrap();
+    std::fs::write(origin.join(".gitignore"), "target\n").unwrap();
+    generate_lockfile(&origin);
+    fixture_git(&origin, &["init", "-q", "-b", "main"]);
+    fixture_git(&origin, &["add", "-A"]);
+    fixture_git(&origin, &["commit", "-q", "-m", "initial"]);
+    let settings = [("MBX_SHARE_WORKSPACE_ROOT", "1")];
+    let mut second = None;
+    for name in ["a", "b"] {
+        let clone = root.path().join(name);
+        fixture_git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        // Each clone's reflog is its own.
+        let reflog = clone.join(".git/logs/HEAD");
+        let mut text = std::fs::read_to_string(&reflog).unwrap_or_default();
+        text.push_str(&format!("checkout of clone {name}\n"));
+        std::fs::create_dir_all(reflog.parent().unwrap()).unwrap();
+        std::fs::write(&reflog, text).unwrap();
+        let (stats, stderr) = build_with(
+            &clone,
+            store.path(),
+            &reports.path().join(format!("{name}.json")),
+            &settings,
+        );
+        if name == "b" {
+            let _ = stderr;
+            second = Some(stats);
+        }
+    }
+    second.unwrap()
+}
+
+/// A library that takes no extern and builds only as a library cannot run a
+/// proc macro, so a reflog that differs per clone no longer splits its key.
+#[test]
+fn clones_with_different_reflogs_share_a_library_that_can_run_no_proc_macro() {
+    let stats = build_two_clones_watching_the_reflog(false);
+    // The only miss is the build script's own compile, which reads the
+    // checkout's manifest directory.
+    assert_eq!(
+        count(&stats, "misses"),
+        1,
+        "`ver` and the crate built on it should hit in the second clone: {stats}"
+    );
+    assert!(count(&stats, "hits") >= 4, "{stats}");
+}
+
+/// With an `--extern` the library might run a proc macro that reads the
+/// reflog, so the reflog stays in its key and the second clone recompiles it.
+#[test]
+fn clones_with_different_reflogs_do_not_share_a_library_that_takes_an_extern() {
+    let stats = build_two_clones_watching_the_reflog(true);
+    let slow = stats["slow_compilations"].to_string();
+    assert!(
+        slow.contains("\"ver\""),
+        "`ver` should be recompiled in the second clone: {stats}"
+    );
 }

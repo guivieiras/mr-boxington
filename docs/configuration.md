@@ -311,6 +311,7 @@ max_total_size = "50GiB" # optional combined budget
 min_free_size = "20GiB"  # default: 10% of each disk
 store_reserve_size = "2GiB" # default; copies that would leave less free are not stored
 interval = "1h"
+max_growth_size = "5GiB" # default: 10% of gc.max_size, at least 5 GiB; free space lost before a sweep comes early
 
 [target]
 views = true
@@ -320,7 +321,7 @@ keep = ["~/src/app"]     # never collected for age or size
 evict_first = [".claude/worktrees"]  # collected first when over budget
 
 [remote]
-url = "https://cache.example.com"  # or "s3://bucket/prefix"
+url = "https://cache.example.com"  # or "s3://bucket/prefix" or "oci://ghcr.io/owner/name"
 namespace = "acme/backend"
 mode = "read-write"
 # s3_endpoint = "https://<account>.r2.cloudflarestorage.com"
@@ -346,7 +347,8 @@ priority = "normal"      # or "low"
 A repository may check in a `.mbx.toml` containing only these settings:
 
 - `incremental`, `eager_incremental`, `shared_incremental`, `share_out_dir`,
-  `share_workspace_root`, `build_script_execution`, and `cc`
+  `share_workspace_root`, `build_script_execution`, `cc`, and
+  `wrap_existing_wrapper`
 - `linker.default` and `linker.profiles`, with any
   [selector](/linkers#selectors) except `path:`
 - `scheduler.enabled`, `scheduler.cpus`, `scheduler.reserve_cpus`,
@@ -388,7 +390,8 @@ crate rebuilt in a second checkout then comes out byte-identical, so the crates
 that depend on it still share cached results. The setting suits a machine that
 builds many checkouts of one repository. The cost is that debug information,
 `file!()`, and panic locations name the placeholder instead of the real source
-path. See
+path. C and C++ that build scripts compile get the same map; with `cl.exe` it
+also rewrites `__FILE__`. See
 [A rebuilt workspace crate records its checkout](/limits#a-rebuilt-workspace-crate-records-its-checkout).
 
 ## Build-script C and C++

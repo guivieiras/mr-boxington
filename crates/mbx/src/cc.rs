@@ -64,6 +64,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         // Preprocessor output retains literal line markers and macro values;
         // its action identity includes the working directory and path roots.
         Portable {
+            msvc: false,
             arguments: Vec::new(),
             values: Vec::new(),
         }
@@ -151,7 +152,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
         ) {
             Ok(restored) => restored,
             Err(error) => {
-                session::report_shim_warning(&format!("cc result was not restored: {error:#}"));
+                session::report_restore_failure("cc result was not restored", &error);
                 None
             }
         };
@@ -225,9 +226,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
             }
             Ok(None) => {}
             Err(error) => {
-                session::report_shim_warning(&format!(
-                    "a flight prediction was not restored: {error:#}"
-                ));
+                session::report_restore_failure("a flight prediction was not restored", &error);
             }
         }
     }
@@ -282,9 +281,10 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
                             return Ok(ExitCode::SUCCESS);
                         }
                         Ok(None) => {}
-                        Err(error) => session::report_shim_warning(&format!(
-                            "a remote flight prediction was not restored: {error:#}"
-                        )),
+                        Err(error) => session::report_restore_failure(
+                            "a remote flight prediction was not restored",
+                            &error,
+                        ),
                     }
                 }
                 Some(AgentResponse::ActionPromise { .. }) => {}
@@ -339,7 +339,7 @@ pub fn compile(compiler: &OsStr, arguments: &[OsString], language: CcLanguage) -
     drop(permit);
     crate::scheduler::record_compiler_memory(&demand, &output.status);
     if verification.is_none() {
-        session::check_low_disk_after_compile();
+        session::check_disk_after_compile();
     }
     let duration_ns = duration_ns(started.elapsed());
     session::record_compiler_invocation_with_diagnostic(
@@ -637,6 +637,49 @@ fn write_caller_depfile<'a>(invocation: &CcInvocation, files: impl Iterator<Item
     }
 }
 
+/// The workspace root, when `share_workspace_root` asks for checkouts to share
+/// objects. The working directory and `OUT_DIR` can lie inside it.
+///
+/// GCC and Clang can record either spelling of a root reached through a link
+/// (`/var` against `/private/var` on macOS), so both are mapped. `cl.exe`
+/// keeps the spelling it was given; the canonical Windows form is a verbatim
+/// path it never records.
+fn shared_workspace_root(family: CcCompilerFamily) -> Vec<String> {
+    let Some(root) = session::share_workspace_root_requested()
+        .then(|| session_path(session::WORKSPACE_ROOT_ENV))
+        .flatten()
+    else {
+        return Vec::new();
+    };
+    let canonical = (!family.is_msvc())
+        .then(|| std::fs::canonicalize(&root).ok())
+        .flatten();
+    [Some(root), canonical]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.to_str().map(str::to_owned))
+        .collect()
+}
+
+/// Place the workspace root among the more specific directories.
+///
+/// The compilers disagree on which map wins when several match a path:
+/// `cl.exe` applies the first `/pathmap`, GCC and Clang the last
+/// `-fdebug-prefix-map`. The root contains the other directories, so it goes
+/// where it loses: last for `cl.exe`, first for the others.
+fn ordered_with_workspace_root(
+    family: CcCompilerFamily,
+    roots: Vec<String>,
+    mut values: Vec<String>,
+) -> Vec<String> {
+    if family.is_msvc() {
+        values.extend(roots);
+    } else {
+        values.splice(0..0, roots);
+    }
+    values
+}
+
 /// The environment values whose absolute paths a compilation is made
 /// independent of, and the check that says it really was.
 ///
@@ -659,11 +702,17 @@ fn write_caller_depfile<'a>(invocation: &CcInvocation, files: impl Iterator<Item
 /// `-fdebug-prefix-map` rather than `-ffile-prefix-map`: the latter also
 /// rewrites `__FILE__`, which a C program can print or assert on, and
 /// changing what a program says at runtime is not this cache's business.
+///
+/// With `share_workspace_root` the workspace root is mapped too, so objects
+/// built from two checkouts of one commit match. `cl.exe`'s `/pathmap` also
+/// rewrites `__FILE__` there; that is the cost of the setting.
 struct Portable {
     /// Flags appended to the real compiler invocation, one per value.
     arguments: Vec<OsString>,
     /// The literal values, for the check before publishing.
     values: Vec<String>,
+    /// Whether the compiler is `cl.exe`, which needs more than a map.
+    msvc: bool,
 }
 
 impl Portable {
@@ -681,10 +730,10 @@ impl Portable {
             Path::new(value).is_absolute()
                 && std::fs::canonicalize(value).is_ok_and(|path| path == physical_dir)
         });
-        // This working-directory remap is for GCC/Clang debug objects. MSVC
-        // ignores /pathmap without /experimental:deterministic; preserve its
-        // existing compilation mode rather than injecting an ignored map.
-        let values = working_dir
+        // This working-directory remap is for GCC/Clang debug objects. For
+        // MSVC the compiler records the `-Fo` path, not its working
+        // directory, so only OUT_DIR is mapped.
+        let values: Vec<String> = working_dir
             .to_str()
             .map(str::to_owned)
             .into_iter()
@@ -695,7 +744,9 @@ impl Portable {
                     .iter()
                     .filter(|_| session::share_out_dir_requested())
                     .filter_map(|name| std::env::var(name).ok()),
-            );
+            )
+            .collect();
+        let values = ordered_with_workspace_root(family, shared_workspace_root(family), values);
         Self::from_values(mappings, family, values)
     }
 
@@ -708,6 +759,7 @@ impl Portable {
         let mut portable = Self {
             arguments: Vec::new(),
             values: Vec::new(),
+            msvc: family.is_msvc(),
         };
         let mut seen = BTreeSet::new();
         for value in values
@@ -726,15 +778,28 @@ impl Portable {
             else {
                 continue;
             };
+            // `cl.exe` compares the map's source side with the spelling it
+            // records, and Cargo's OUT_DIR can mix in a forward slash that
+            // the recorded `-Fo` path does not match. Spell it with
+            // backslashes only, and keep both spellings for the check that
+            // an output no longer names the directory.
+            let spelled = if family.is_msvc() {
+                value.replace('/', "\\")
+            } else {
+                value.clone()
+            };
             let mut flag = OsString::from(if family.is_msvc() {
                 "/pathmap:"
             } else {
                 "-fdebug-prefix-map="
             });
-            flag.push(&value);
+            flag.push(&spelled);
             flag.push("=");
             flag.push(&placeholder);
             portable.arguments.push(flag);
+            if spelled != value {
+                portable.values.push(spelled);
+            }
             portable.values.push(value);
         }
         portable
@@ -746,6 +811,39 @@ impl Portable {
         }
         let mut applied = arguments.to_vec();
         applied.extend(self.arguments.iter().cloned());
+        if self.msvc {
+            // `cl.exe` ignores `/pathmap` (warning D9007) unless the
+            // compiler is also asked to be deterministic. The mode turns
+            // `__DATE__`, `__TIME__` and `__TIMESTAMP__` into warning C5048,
+            // which `/wd5048` keeps from failing a `/WX` build. Such a
+            // compilation is still never cached: the inputs are scanned for
+            // the macros, and so are the command-line definitions.
+            //
+            // A caller that already chose a policy for C5048 (`/we5048` to
+            // fail on it, or `/w15048` to show it) keeps that choice: the
+            // later `/wd5048` would silence it and let the compile succeed.
+            let sets_policy = |argument: &OsString| {
+                let argument = argument.to_string_lossy().to_ascii_lowercase();
+                argument.strip_prefix(['/', '-']).is_some_and(|option| {
+                    matches!(option, "we5048" | "wd5048") || {
+                        option
+                            .strip_prefix('w')
+                            .is_some_and(|rest| rest.len() == 5 && rest.ends_with("5048"))
+                    }
+                })
+            };
+            let deterministic = |argument: &OsString| {
+                argument
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("/experimental:deterministic")
+            };
+            if !arguments.iter().any(deterministic) {
+                applied.push("/experimental:deterministic".into());
+            }
+            if !arguments.iter().any(sets_policy) {
+                applied.push("/wd5048".into());
+            }
+        }
         Cow::Owned(applied)
     }
 
@@ -781,6 +879,56 @@ impl Portable {
                     .entry(spelling)
                     .or_default()
                     .insert(&mapping.placeholder);
+            }
+        }
+        // A mapped value (the workspace root, say) rewrites the roots below it
+        // to the value's placeholder plus the rest of the path, so an object
+        // names `${workspace}/target/...` and never the literal target root.
+        // Look for that spelling too, and bind it to the root it stands for.
+        // The value and the root can each be spelled through a link, so try
+        // the spelling given and the canonical one on both sides.
+        for value in &self.values {
+            let canonical_value =
+                std::fs::canonicalize(value).unwrap_or_else(|_| PathBuf::from(value));
+            for value in [PathBuf::from(value), canonical_value] {
+                let Ok(mapped) = normalize_mapped_path(&value, Path::new("/"), mappings) else {
+                    continue;
+                };
+                for mapping in mappings {
+                    for root in [
+                        Some(mapping.root.clone()),
+                        std::fs::canonicalize(&mapping.root).ok(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        // A prefix map rewrites text, so `/repo` also rewrites
+                        // `/repo-target`: match the textual prefix and keep
+                        // the suffix as written.
+                        // On Unix a backslash can be part of a name, so only
+                        // Windows paths get their separators unified.
+                        let text = |path: &Path| {
+                            let text = path.to_string_lossy().into_owned();
+                            if cfg!(windows) {
+                                text.replace('\\', "/")
+                            } else {
+                                text
+                            }
+                        };
+                        let root_text = text(&root);
+                        let value_text = text(&value);
+                        let Some(rest) = root_text.strip_prefix(value_text.as_str()) else {
+                            continue;
+                        };
+                        if rest.is_empty() {
+                            continue;
+                        }
+                        spellings
+                            .entry(format!("{mapped}{rest}"))
+                            .or_default()
+                            .insert(&mapping.placeholder);
+                    }
+                }
             }
         }
         if spellings.is_empty() {

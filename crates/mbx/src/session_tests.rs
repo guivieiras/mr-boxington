@@ -5,7 +5,7 @@ use super::shims::{ShimLease, first_in_path};
 use super::shims::{binary_identity, installation_identity};
 use super::shims::{is_shim_directory, mark_shim_directory};
 use super::*;
-use crate::config::SummaryStyle;
+use crate::config::{SummaryStyle, SweepTriggers};
 
 #[test]
 fn low_disk_session_settings_require_an_explicit_session_policy() {
@@ -16,11 +16,16 @@ fn low_disk_session_settings_require_an_explicit_session_policy() {
             .to_string_lossy()
             .into_owned()
     };
+    let triggers = SweepTriggers {
+        min_free: Some(crate::config::MinFree::Bytes(90)),
+        max_growth_bytes: Some(4096),
+    };
     assert_eq!(
-        session_gc_environment(&config, Some(crate::config::MinFree::Bytes(90))),
+        session_gc_environment(&config, triggers),
         vec![
             (GC_AUTO_ENV.to_string(), "1".to_string()),
             (GC_MIN_FREE_ENV.to_string(), "90".to_string()),
+            (GC_MAX_GROWTH_ENV.to_string(), "4096".to_string()),
             (GC_CACHE_DIR_ENV.to_string(), absolute(Path::new("/cache"))),
             (
                 GC_TARGET_ROOT_ENV.to_string(),
@@ -33,30 +38,58 @@ fn low_disk_session_settings_require_an_explicit_session_policy() {
         ]
     );
     assert_eq!(
-        low_disk_min_free_from_environment(None, Some("90")),
+        sweep_triggers_from_environment(None, Some("90"), Some("4096")),
         None,
         "a persistent wrapper has no session setting"
     );
     assert_eq!(
-        low_disk_min_free_from_environment(Some("0"), Some("90")),
+        sweep_triggers_from_environment(Some("0"), Some("90"), Some("4096")),
         None,
         "gc.auto=false is carried through the session"
     );
     assert_eq!(
-        low_disk_min_free_from_environment(Some("1"), None),
+        sweep_triggers_from_environment(Some("1"), None, None),
         None,
-        "a missing floor leaves the hook disabled"
+        "a missing floor and growth limit leave the hook disabled"
     );
     assert_eq!(
-        low_disk_min_free_from_environment(Some("1"), Some("share")),
-        Some(crate::config::MinFree::ShareOfDisk)
+        sweep_triggers_from_environment(Some("1"), Some(""), Some("")),
+        None,
+        "both settings off, as a session writes them"
     );
+    assert_eq!(
+        sweep_triggers_from_environment(Some("1"), Some("share"), Some("")),
+        Some(SweepTriggers {
+            min_free: Some(crate::config::MinFree::ShareOfDisk),
+            max_growth_bytes: None,
+        })
+    );
+    assert_eq!(
+        sweep_triggers_from_environment(Some("1"), Some(""), Some("4096")),
+        Some(SweepTriggers {
+            min_free: None,
+            max_growth_bytes: Some(4096),
+        }),
+        "the growth limit alone keeps the hook"
+    );
+    assert_eq!(
+        sweep_triggers_from_environment(Some("1"), Some("90"), Some("lots")),
+        Some(triggers_without_growth()),
+        "a malformed limit turns off only its own check"
+    );
+}
+
+fn triggers_without_growth() -> SweepTriggers {
+    SweepTriggers {
+        min_free: Some(crate::config::MinFree::Bytes(90)),
+        max_growth_bytes: None,
+    }
 }
 
 #[test]
 fn low_disk_session_cache_dir_is_absolute_for_shims() {
     let config = Config::for_test(Path::new("relative-cache"));
-    let environment = session_gc_environment(&config, None);
+    let environment = session_gc_environment(&config, SweepTriggers::default());
     let cache_dir = environment
         .iter()
         .find_map(|(name, value)| (name == GC_CACHE_DIR_ENV).then_some(value));
@@ -72,7 +105,7 @@ fn low_disk_session_cache_dir_is_absolute_for_shims() {
 fn low_disk_session_target_root_is_absolute_for_shims() {
     let mut config = Config::for_test(Path::new("cache"));
     config.target.root = PathBuf::from("relative-targets");
-    let environment = session_gc_environment(&config, None);
+    let environment = session_gc_environment(&config, SweepTriggers::default());
     let target_root = environment
         .iter()
         .find_map(|(name, value)| (name == GC_TARGET_ROOT_ENV).then_some(value));
@@ -247,6 +280,7 @@ fn test_config(cache_dir: &Path) -> Config {
         compiler_warm: None,
         share_out_dir: false,
         restore_hardlink: true,
+        build_servers: Vec::new(),
         store_hardlink: None,
         share_workspace_root: false,
         build_script_execution: false,
@@ -254,6 +288,7 @@ fn test_config(cache_dir: &Path) -> Config {
         cc: false,
         cc_store_path_specific: true,
         forward_compiler_notifications: true,
+        wrap_existing_wrapper: false,
         remote: Default::default(),
         http: Default::default(),
         gc: Default::default(),
@@ -368,6 +403,39 @@ async fn session_environment_directs_cargo_at_the_shim() {
     assert!(!values.contains_key("CARGO_INCREMENTAL"));
     assert_eq!(values.get(VERIFY_ENV).unwrap(), "0");
     assert_eq!(values.get(BUILD_SCRIPT_EXECUTION_ENV).unwrap(), "0");
+
+    session.finish().await.unwrap();
+}
+
+/// Asked to cache inside the project's wrapper, a session still carries that
+/// wrapper to the shim, but no longer treats the build as one that caches
+/// nothing: Cargo's incremental setting is handled as in any cached build.
+#[tokio::test]
+async fn a_wrapper_the_session_runs_inside_does_not_defer_the_build() {
+    let cache = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        wrap_existing_wrapper: true,
+        ..test_config(cache.path())
+    };
+    let session = CacheSession::start(session_dir.path(), &config)
+        .await
+        .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::from([("RUSTC_WRAPPER".into(), "existing".into())]);
+    let run = session
+        .begin(
+            workspace.path(),
+            &workspace.path().join("target"),
+            &["build".to_string()],
+            &mut values,
+        )
+        .await;
+
+    assert!(run.is_some());
+    assert_eq!(values.get(PREVIOUS_RUSTC_WRAPPER_ENV).unwrap(), "existing");
+    assert_eq!(values.get(WRAP_EXISTING_WRAPPER_ENV).unwrap(), "1");
+    assert_eq!(values.get("CARGO_INCREMENTAL").unwrap(), "0");
 
     session.finish().await.unwrap();
 }
@@ -1402,37 +1470,57 @@ fn a_hit_on_the_literal_key_is_not_also_a_miss() {
     assert_eq!(cache_misses(&stats), 0);
 }
 
+const BETA: &str = "rustc 1.101.0-beta.6 (0b4f4a3e1 2026-11-30)";
+const STABLE: &str = "rustc 1.100.1 (5a2b1c9d0 2026-11-20)";
+
 #[test]
-fn a_loaded_manifest_that_matched_nothing_is_called_out() {
-    // The shape a toolchain update leaves behind: a warm store, a manifest
-    // full of predictions, and not one lookup all build.
-    let unmatched = agent_stats(|stats| {
-        stats.unconsulted = 255;
-        stats.predictions_loaded = 257;
+fn compilations_recorded_with_another_compiler_are_called_out() {
+    // A warm store after a toolchain update: what this build compiles was
+    // recorded before, only with the old compiler.
+    let changed = agent_stats(|stats| {
+        stats.unconsulted = 343;
+        stats.predictions_loaded = 590;
+        stats.compiler_changes = BTreeMap::from([((BETA.into(), STABLE.into()), 340)]);
     });
-    assert!(stale_manifest_note(&unmatched).unwrap().contains("257"));
+    assert_eq!(
+        compiler_change_note(&changed).unwrap(),
+        format!(
+            "mbx[cache]: 340 of them were recorded by earlier builds only with {BETA}, and this build uses {STABLE}; predictions do not carry over to another compiler (a toolchain update does this)"
+        )
+    );
 
-    // A genuinely cold store has nothing to explain.
+    // Two older compilers, most frequent first.
+    let mixed = agent_stats(|stats| {
+        stats.unconsulted = 12;
+        stats.compiler_changes = BTreeMap::from([
+            ((BETA.into(), STABLE.into()), 2),
+            (("rustc 1.99.0".into(), STABLE.into()), 10),
+        ]);
+    });
+    assert!(
+        compiler_change_note(&mixed)
+            .unwrap()
+            .contains(&format!("12 of them were recorded by earlier builds only with rustc 1.99.0 (10), {BETA} (2), and this build uses {STABLE};")),
+    );
+}
+
+#[test]
+fn compilations_nothing_recorded_are_not_blamed_on_the_compiler() {
+    // The first Clippy run after `cargo test` with one toolchain: the shared
+    // manifest predicts hundreds of compilations, none of them Clippy's, and
+    // nothing looks anything up. Nothing about the compiler changed.
+    let new_command = agent_stats(|stats| {
+        stats.unconsulted = 249;
+        stats.predictions_loaded = 343;
+    });
+    assert_eq!(compiler_change_note(&new_command), None);
+    let summary = ci_summary(&new_command);
+    assert!(!summary.contains("toolchain"), "{summary}");
+    assert!(!summary.contains("recorded by earlier builds"), "{summary}");
+
+    // A genuinely cold store has nothing to explain either.
     let cold = agent_stats(|stats| stats.unconsulted = 255);
-    assert_eq!(stale_manifest_note(&cold), None);
-
-    // A session whose lookups happened was matching its manifest fine; the
-    // stragglers are ordinary cold units, not a stale baseline.
-    let live = agent_stats(|stats| {
-        stats.unconsulted = 2;
-        stats.lookups = 253;
-        stats.predictions_loaded = 257;
-    });
-    assert_eq!(stale_manifest_note(&live), None);
-
-    // The first `cargo test --no-run` after `cargo build`: the shared manifest
-    // predicts the whole build, and the two test harnesses it has never seen
-    // are all that compiles. Nothing about the toolchain changed.
-    let new_shape = agent_stats(|stats| {
-        stats.unconsulted = 2;
-        stats.predictions_loaded = 816;
-    });
-    assert_eq!(stale_manifest_note(&new_shape), None);
+    assert_eq!(compiler_change_note(&cold), None);
 }
 
 #[test]
@@ -1568,12 +1656,21 @@ fn ci_summary_preserves_verification_and_failure_diagnostics() {
 }
 
 #[test]
-fn ci_summary_explains_an_unmatched_manifest() {
+fn ci_summary_explains_a_compiler_change() {
+    // After `test` and `clippy` with one toolchain, the manifest holds twice
+    // what either build compiles; the note no longer depends on that ratio.
     let stats = agent_stats(|stats| {
-        stats.unconsulted = 20;
-        stats.predictions_loaded = 20;
+        stats.unconsulted = 249;
+        stats.predictions_loaded = 590;
+        stats.compiler_changes = BTreeMap::from([((BETA.into(), STABLE.into()), 249)]);
     });
-    assert!(ci_summary(&stats).contains("none matched this build"));
+    let summary = ci_summary(&stats);
+    assert!(
+        summary.contains(&format!(
+            "mbx[cache]: 249 compilations had no usable prior inputs or matching prediction for a lookup\nmbx[cache]: 249 of them were recorded by earlier builds only with {BETA}, and this build uses {STABLE};"
+        )),
+        "{summary}"
+    );
 }
 
 #[test]
@@ -1620,9 +1717,9 @@ fn an_off_summary_still_writes_the_versioned_stats_report() {
     // Bumped whenever the report grows a field, so a reader can tell from the
     // version alone which ones it may expect.
     // Bumped to 5 when `compiler` stopped carrying an "incremental" entry and
-    // the count moved to a field of its own, and to 6 for the
-    // `shared_state_*` fields.
-    assert_eq!(report["version"], 6);
+    // the count moved to a field of its own, to 6 for the `shared_state_*`
+    // fields, and to 7 for `remote_absent_blobs`.
+    assert_eq!(report["version"], 7);
     assert_eq!(report["predictions_loaded"], 11);
     assert_eq!(report["session_duration_ns"], 42);
     assert_eq!(report["hits"], 2);

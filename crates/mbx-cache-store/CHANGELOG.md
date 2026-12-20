@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.4...mbx-cache-store-v0.3.5) - 2026-12-19
+
+### Fixed
+
+- *(gc)* keep what each live checkout's latest build used when trimming to size ([#1237](https://github.com/jdx/mr-boxington/pull/1237))
+
+## [0.3.4](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.3...mbx-cache-store-v0.3.4) - 2026-12-18
+
+### Added
+
+- *(cache)* store the remote cache in an OCI registry ([#1206](https://github.com/jdx/mr-boxington/pull/1206))
+
+### Fixed
+
+- *(gc)* remove lookup records and build receipts of deleted workspaces ([#1218](https://github.com/jdx/mr-boxington/pull/1218))
+- *(cache)* say when a toolchain change is why nothing was looked up ([#1202](https://github.com/jdx/mr-boxington/pull/1202))
+
+## [0.3.3](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.2...mbx-cache-store-v0.3.3) - 2026-12-16
+
+### Other
+
+- updated the following local packages: mbx-cache-core
+
 ## [0.3.2](https://github.com/jdx/mr-boxington/compare/mbx-cache-store-v0.3.1...mbx-cache-store-v0.3.2) - 2026-12-14
 
 ### Fixed

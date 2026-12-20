@@ -2005,7 +2005,7 @@ fn predicted_mapping_root_round_trips() {
 }
 
 #[test]
-fn absolute_environment_values_remain_literal_action_inputs() {
+fn absolute_environment_values_are_digested_as_written() {
     let invocation = common_invocation();
     let mut first_context = context(&[
         ("src/lib.rs", "source"),
@@ -2027,15 +2027,61 @@ fn absolute_environment_values_remain_literal_action_inputs() {
     );
     let second = invocation.action(second_context).unwrap();
 
-    // The descriptor is canonical JSON, so the value appears the way JSON writes it --
-    // on Windows that means escaped separators. Quote it with the same serializer instead
-    // of hand-rolling the escaping; that also pins the surrounding quotes, so this only
-    // matches a whole JSON string rather than any substring.
-    let descriptor = String::from_utf8(first.bytes).unwrap();
-    let expected =
-        String::from_utf8(canonical_json(&first_out_dir.display().to_string()).unwrap()).unwrap();
-    assert!(descriptor.contains(&expected), "{descriptor}");
+    let descriptor: serde_json::Value = serde_json::from_slice(&first.bytes).unwrap();
+    let literal = digest(&first_out_dir.display().to_string()).hash;
+    assert_eq!(descriptor["environment"]["OUT_DIR"], *literal);
     assert_ne!(first.digest, second.digest);
+}
+
+/// `env!` may read a token, and the descriptor is a blob that a shared cache
+/// receives, so it names every value by digest only.
+#[test]
+fn the_action_descriptor_holds_digests_of_environment_values() {
+    const CANARY: &str = "environment-canary-7f3a9";
+    let invocation = common_invocation();
+    let inputs = &[
+        ("src/lib.rs", "source"),
+        ("target/debug/deps/libserde.rlib", "serde"),
+    ];
+    let action = |value: Option<&str>, portable: bool| {
+        let mut context = context(inputs);
+        context
+            .environment
+            .insert("DECLARED".into(), value.map(str::to_owned));
+        if portable {
+            context.portable_environment.insert("DECLARED".into());
+        }
+        invocation.action(context).unwrap()
+    };
+    let held = |action: &RustcAction| {
+        let text = String::from_utf8(action.bytes.clone()).unwrap();
+        assert!(!text.contains("canary"), "{text}");
+        let descriptor: serde_json::Value = serde_json::from_str(&text).unwrap();
+        // Keeps these keys apart from ones that held values as written.
+        assert_eq!(descriptor["environment_encoding"], "blake3");
+        descriptor["environment"]["DECLARED"].clone()
+    };
+
+    let set = action(Some(CANARY), false);
+    assert_eq!(held(&set), *digest(CANARY).hash);
+    assert_ne!(set.digest, action(Some("another-canary"), false).digest);
+    let unset = action(None, false);
+    assert!(held(&unset).is_null());
+    assert_ne!(unset.digest, action(Some(""), false).digest);
+
+    // With no value to encode, the key is what it was before values were
+    // digested, so nothing is rebuilt for it.
+    let mut none_set = context(inputs);
+    none_set.environment = BTreeMap::from([("DECLARED".into(), None)]);
+    let text = String::from_utf8(invocation.action(none_set).unwrap().bytes).unwrap();
+    assert!(!text.contains("environment_encoding"), "{text}");
+
+    // A portable value is digested in its placeholder spelling.
+    let path = workspace().join("canary.h").display().to_string();
+    assert_eq!(
+        held(&action(Some(&path), true)),
+        *digest("${workspace}/canary.h").hash
+    );
 }
 
 /// The counterpart to the test above. Naming `OUT_DIR` portable normalizes
@@ -2246,6 +2292,41 @@ fn models_parallel_frontend_options_in_the_action_key() {
         RustcInvocation::parse(&args(&["-Zuse-sync-unwind=true", "src/lib.rs"])),
         Err(BypassReason::UnknownFlag("-Zuse-sync-unwind=true".into()))
     );
+
+    let old_solver = invocation(&["-Znext-solver=no"]);
+    assert_eq!(old_solver, invocation(&["-Z", "next-solver=no"]));
+    assert_ne!(
+        key(old_solver),
+        key(invocation(&["-Znext-solver=globally"]))
+    );
+    assert_eq!(
+        RustcInvocation::parse(&args(&["-Znext-solver=maybe", "src/lib.rs"])),
+        Err(BypassReason::UnknownFlag("-Znext-solver=maybe".into()))
+    );
+
+    let bare = invocation(&["-Znext-solver"]);
+    assert_eq!(bare, invocation(&["-Z", "next-solver"]));
+    let coherence = invocation(&["-Znext-solver=coherence"]);
+    assert_eq!(coherence, invocation(&["-Z", "next-solver=coherence"]));
+    let keys = [
+        key(bare),
+        key(coherence),
+        key(invocation(&["-Znext-solver=no"])),
+        key(invocation(&["-Znext-solver=globally"])),
+    ];
+    for (i, left) in keys.iter().enumerate() {
+        for right in &keys[i + 1..] {
+            assert_ne!(left, right);
+        }
+    }
+    for spelling in [&["-Znext-solver="][..], &["-Z", "next-solver="]] {
+        let mut arguments = spelling.to_vec();
+        arguments.push("src/lib.rs");
+        assert_eq!(
+            RustcInvocation::parse(&args(&arguments)),
+            Err(BypassReason::MissingValue("-Znext-solver".into()))
+        );
+    }
 }
 
 #[test]
@@ -2907,6 +2988,25 @@ fn native_links_are_admitted_only_when_the_caller_models_them() {
     assert!(RustcInvocation::parse_with(&binary, native_links()).is_ok());
 }
 
+/// A `harness = false` test target is compiled with `--cfg test` but neither
+/// `--test` nor `--crate-type`, so rustc builds a plain binary. It links like
+/// any other executable and must not be mistaken for something unlinkable.
+#[test]
+fn a_harnessless_test_binary_is_a_native_link() {
+    let harnessless = args(&[
+        "--crate-name=acceptance",
+        "--emit=dep-info,link",
+        "--cfg",
+        "test",
+        "tests/acceptance.rs",
+    ]);
+    assert_eq!(
+        RustcInvocation::parse(&harnessless),
+        Err(BypassReason::UnsupportedCrateType("bin".into()))
+    );
+    assert!(RustcInvocation::parse_with(&harnessless, native_links()).is_ok());
+}
+
 /// A linked program has the host executable extension, and its executable bit
 /// is part of what the cache promises to restore.
 #[test]
@@ -2933,7 +3033,12 @@ fn a_native_program_uses_the_host_executable_name() {
 
     let outputs = invocation.outputs(&working_dir).unwrap();
 
-    assert_eq!(outputs.files, vec![linked.clone()]);
+    // rustc's MSVC linker always writes a PDB beside the program.
+    let mut expected = vec![linked.clone()];
+    if cfg!(target_env = "msvc") {
+        expected.push(linked.with_extension("pdb"));
+    }
+    assert_eq!(outputs.files, expected);
     assert!(outputs.is_executable(&linked));
     assert!(invocation.links_natively());
 }
@@ -2962,6 +3067,35 @@ fn a_debug_native_program_caches_its_pdb() {
             .iter()
             .any(|path| path.extension().is_some_and(|ext| ext == "exe"))
     );
+    assert!(
+        outputs
+            .files
+            .iter()
+            .any(|path| path.extension().is_some_and(|ext| ext == "pdb"))
+    );
+}
+
+/// rustc's MSVC linker passes `/DEBUG` whatever `-C debuginfo` says, so a link
+/// with debug info off still writes a PDB, and a restore has to bring it back
+/// with the program or leave another link's PDB beside it.
+#[cfg(target_env = "msvc")]
+#[test]
+fn a_native_program_without_debuginfo_caches_its_pdb() {
+    let working_dir = workspace();
+    let invocation = RustcInvocation::parse_with(
+        &args(&[
+            "--crate-name=widget",
+            "--test",
+            "--emit=dep-info,link",
+            "--out-dir=target/debug/deps",
+            "-Cdebuginfo=0",
+            "src/lib.rs",
+        ]),
+        native_links(),
+    )
+    .unwrap();
+
+    let outputs = invocation.outputs(&working_dir).unwrap();
     assert!(
         outputs
             .files
@@ -3144,7 +3278,7 @@ fn modeling_the_linker_leaves_existing_keys_untouched() {
     // at which someone confirms whose change it was.
     assert_eq!(
         action.digest.key(),
-        "blake3/943ce7a1474e7e3aeb11e54fd513bfe7ef44fd5367f3a5486197b730c6f1e0d3/865"
+        "blake3/f87089d7f947fb694ca85e3c762821cab5dea2557884521a254eac06a4403e84/956"
     );
 }
 
@@ -3425,26 +3559,37 @@ fn linked_proc_macro_uses_the_native_link_tier() {
     .unwrap();
 
     assert!(invocation.links_natively());
+    let mut expected = vec![
+        absolute(&[
+            "workspace",
+            "target",
+            "debug",
+            "deps",
+            &format!(
+                "{}widget{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ),
+        ]),
+        absolute(&["workspace", "target", "debug", "deps", "libwidget.rmeta"]),
+    ];
+    // rustc's MSVC linker always writes a PDB beside the library.
+    if cfg!(target_env = "msvc") {
+        expected.push(absolute(&[
+            "workspace",
+            "target",
+            "debug",
+            "deps",
+            "widget.pdb",
+        ]));
+    }
     assert_eq!(
         invocation.outputs(&absolute(&["workspace"])).unwrap().files,
-        [
-            absolute(&[
-                "workspace",
-                "target",
-                "debug",
-                "deps",
-                &format!(
-                    "{}widget{}",
-                    std::env::consts::DLL_PREFIX,
-                    std::env::consts::DLL_SUFFIX
-                ),
-            ]),
-            absolute(&["workspace", "target", "debug", "deps", "libwidget.rmeta"]),
-        ]
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>()
+        expected
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
     );
 }
 
@@ -3766,6 +3911,289 @@ fn msvc_stack_and_reproducibility_options_are_keyed_on_a_native_link() {
     }
 }
 
+/// A symbol named by `/EXPORT:` is keyed as text on an MSVC executable, and the
+/// import library and export file the linker writes beside it are outputs.
+/// Anywhere else it bypasses: another host's linker may read it as a file, and
+/// only an executable lists those side outputs.
+#[test]
+fn msvc_exports_are_keyed_on_a_native_executable() {
+    let flag = "-Clink-arg=/EXPORT:NvOptimusEnablement,DATA";
+    let link = |crate_type: &str| {
+        args(&[
+            "--crate-name=viewer",
+            crate_type,
+            "--emit=dep-info,link",
+            "--out-dir=target/debug/deps",
+            "-Cextra-filename=-abc",
+            flag,
+            "src/main.rs",
+        ])
+    };
+    let bypass = Err(BypassReason::UnmodeledLinkArgument(
+        flag.strip_prefix("-C").unwrap().into(),
+    ));
+    assert_eq!(
+        RustcInvocation::parse_with(&link("--crate-type=proc-macro"), native_links()),
+        bypass,
+        "a proc macro must keep bypassing"
+    );
+    // `lld-link` writes an import library and no export file, so only
+    // `link.exe` is modeled; any other linker keeps bypassing.
+    for linker in [
+        "-Clinker=lld-link",
+        "-Clinker=rust-lld.exe",
+        "-Clinker-flavor=lld-link",
+    ] {
+        let mut arguments = link("--crate-type=bin");
+        arguments.insert(0, linker.into());
+        assert_eq!(
+            RustcInvocation::parse_with(&arguments, native_links()),
+            bypass,
+            "{linker} must keep bypassing"
+        );
+    }
+    let parsed = RustcInvocation::parse_with(&link("--crate-type=bin"), native_links());
+    if !cfg!(target_env = "msvc") {
+        assert_eq!(parsed, bypass, "an export must bypass off MSVC");
+        return;
+    }
+    let parsed = parsed.unwrap();
+    assert!(parsed.links_natively());
+    let directory = tempfile::tempdir().unwrap();
+    let outputs = parsed.outputs(directory.path()).unwrap();
+    let names: Vec<_> = outputs
+        .files
+        .iter()
+        .filter_map(|file| file.file_name()?.to_str().map(str::to_owned))
+        .collect();
+    for expected in ["viewer-abc.exe", "viewer-abc.lib", "viewer-abc.exp"] {
+        assert!(names.iter().any(|name| name == expected), "{names:?}");
+    }
+}
+
+/// What a build script that embeds an icon (`winresource`, `embed-resource`)
+/// hands the linker, written the way `rc.exe` writes it.
+fn write_compiled_resource(path: &Path, marker: &str) {
+    let mut bytes = EMPTY_RESOURCE_ENTRY.to_vec();
+    bytes.extend_from_slice(marker.as_bytes());
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn only_a_file_starting_with_the_empty_resource_entry_is_a_compiled_resource() {
+    let directory = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let resource = directory.path().join("app_res.res");
+    write_compiled_resource(&resource, "icon");
+    assert!(is_compiled_resource(&resource));
+    // `embed-resource` names the same data `.lib`.
+    let library = directory.path().join("app.LIB");
+    write_compiled_resource(&library, "icon");
+    assert!(is_compiled_resource(&library));
+    // An object or an archive can carry `/DEFAULTLIB:` directives.
+    assert!(!is_compiled_resource(&write(
+        "real.lib",
+        b"!<arch>\nrest of an archive, long enough"
+    )));
+    assert!(!is_compiled_resource(&write(
+        "text.res",
+        b"not a resource, but longer than a header"
+    )));
+    assert!(!is_compiled_resource(&write(
+        "short.res",
+        &EMPTY_RESOURCE_ENTRY[..31]
+    )));
+    let object = directory.path().join("app.obj");
+    write_compiled_resource(&object, "icon");
+    assert!(!is_compiled_resource(&object), "only .res and .lib qualify");
+    assert!(!is_compiled_resource(&directory.path().join("missing.res")));
+    // A resource past the size bound is never read whole into the key builder.
+    let huge = directory.path().join("huge.res");
+    write_compiled_resource(&huge, "icon");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&huge)
+        .unwrap()
+        .set_len(MAX_RESOURCE_BYTES + 1)
+        .unwrap();
+    assert!(!is_compiled_resource(&huge));
+}
+
+/// A resource handed to an MSVC link is a required input, keyed by content,
+/// and nothing else that names a file is. Off MSVC it still bypasses.
+#[test]
+fn a_compiled_resource_link_argument_is_a_required_input_on_msvc() {
+    let directory = tempfile::tempdir().unwrap();
+    let resource = directory.path().join("viewer_res.res");
+    write_compiled_resource(&resource, "icon");
+    let text = directory.path().join("notes.res");
+    std::fs::write(&text, "text").unwrap();
+    let link = |path: &Path| {
+        args(&[
+            "--crate-name=viewer",
+            "--crate-type=bin",
+            "--emit=dep-info,link",
+            "--out-dir=target/debug/deps",
+            &format!("-Clink-arg={}", path.display()),
+            "src/main.rs",
+        ])
+    };
+    let parsed = RustcInvocation::parse_with(&link(&resource), native_links());
+    if !cfg!(target_env = "msvc") {
+        assert!(matches!(
+            parsed,
+            Err(BypassReason::UnmodeledLinkArgument(_))
+        ));
+        return;
+    }
+    let parsed = parsed.unwrap();
+    assert!(parsed.links_natively());
+    assert!(parsed.required_inputs_in(&workspace()).contains(&resource));
+    assert!(matches!(
+        RustcInvocation::parse_with(&link(&text), native_links()),
+        Err(BypassReason::UnmodeledLinkArgument(_))
+    ));
+    // A relative path is never modeled.
+    assert!(matches!(
+        RustcInvocation::parse_with(
+            &args(&[
+                "--crate-name=viewer",
+                "--crate-type=bin",
+                "--emit=dep-info,link",
+                "--out-dir=target/debug/deps",
+                "-Clink-arg=out/viewer_res.res",
+                "src/main.rs",
+            ]),
+            native_links()
+        ),
+        Err(BypassReason::UnmodeledLinkArgument(_))
+    ));
+}
+
+/// Only the resource differs between these actions: the invocation, the source
+/// and the linker are the same, so the key must follow its content, and two
+/// checkouts holding the same resource must agree on it.
+#[cfg(target_env = "msvc")]
+#[test]
+fn a_compiled_resource_is_keyed_by_content_and_not_by_checkout() {
+    let key = |checkout: &str, icon: &str| {
+        let directory = tempfile::tempdir().unwrap();
+        let resource = directory.path().join("out").join("viewer_res.res");
+        std::fs::create_dir_all(resource.parent().unwrap()).unwrap();
+        write_compiled_resource(&resource, icon);
+        let resource_text = resource.to_str().unwrap().to_owned();
+        let invocation = RustcInvocation::parse_with(
+            &args(&[
+                "--crate-name=viewer",
+                "--crate-type=bin",
+                "--emit=dep-info,link",
+                "--out-dir=target/debug/deps",
+                &format!("-Clink-arg={resource_text}"),
+                "src/main.rs",
+            ]),
+            native_links(),
+        )
+        .unwrap();
+        let mut context = context(&[("src/main.rs", "source")]);
+        context.inputs.push(ActionInput {
+            path: resource.clone(),
+            digest: CacheDigest::blake3(&std::fs::read(&resource).unwrap()),
+        });
+        context
+            .path_mappings
+            .push(PathMapping::new(directory.path().join("out"), "out_dir"));
+        let action = invocation
+            .action_linked_by(context, Some(test_linker()))
+            .unwrap();
+        // The checkout's own directory never reaches the key.
+        let json = String::from_utf8(action.bytes).unwrap();
+        assert!(
+            !json.contains(directory.path().to_str().unwrap()),
+            "{checkout}: {json}"
+        );
+        assert!(json.contains("${out_dir}"), "{checkout}: {json}");
+        action.digest
+    };
+
+    assert_eq!(key("first", "icon"), key("second", "icon"));
+    assert_ne!(key("first", "icon"), key("third", "other icon"));
+}
+
+/// The file is read again when the key is built: one swapped for an archive
+/// after the parse, or changed since it was hashed, bypasses.
+#[cfg(target_env = "msvc")]
+#[test]
+fn a_resource_replaced_after_parsing_bypasses() {
+    let directory = tempfile::tempdir().unwrap();
+    let resource = directory.path().join("viewer_res.res");
+    write_compiled_resource(&resource, "icon");
+    let resource_text = resource.to_str().unwrap().to_owned();
+    let invocation = RustcInvocation::parse_with(
+        &args(&[
+            "--crate-name=viewer",
+            "--crate-type=bin",
+            "--emit=dep-info,link",
+            "--out-dir=target/debug/deps",
+            &format!("-Clink-arg={resource_text}"),
+            "src/main.rs",
+        ]),
+        native_links(),
+    )
+    .unwrap();
+    let keyed = |digest_of: &[u8]| {
+        let mut context = context(&[("src/main.rs", "source")]);
+        context.inputs.push(ActionInput {
+            path: resource.clone(),
+            digest: CacheDigest::blake3(digest_of),
+        });
+        context
+            .path_mappings
+            .push(PathMapping::new(directory.path(), "out_dir"));
+        invocation.action_linked_by(context, Some(test_linker()))
+    };
+    assert!(keyed(&std::fs::read(&resource).unwrap()).is_ok());
+    // Hashed bytes that are not the file's.
+    assert!(matches!(
+        keyed(b"something else"),
+        Err(BypassReason::InputChanged(_))
+    ));
+    // The file turned into an archive before it was hashed: a valid result
+    // that must stay out of the cache, not one to discard.
+    std::fs::write(&resource, b"!<arch>\nlong enough to be read as an archive").unwrap();
+    assert!(matches!(
+        keyed(&std::fs::read(&resource).unwrap()),
+        Err(BypassReason::UnmodeledLinkArgument(_))
+    ));
+    // A file that grew past the size bound is never read whole: it stays out
+    // of the cache, whatever digest was keyed, and the result is kept.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&resource)
+        .unwrap()
+        .set_len(MAX_RESOURCE_BYTES + 1)
+        .unwrap();
+    let grown = CacheDigest::blake3(b"any digest at all");
+    let keyed_with = |digest: CacheDigest| {
+        let mut context = context(&[("src/main.rs", "source")]);
+        context.inputs.push(ActionInput {
+            path: resource.clone(),
+            digest,
+        });
+        context
+            .path_mappings
+            .push(PathMapping::new(directory.path(), "out_dir"));
+        invocation.action_linked_by(context, Some(test_linker()))
+    };
+    assert!(matches!(
+        keyed_with(grown),
+        Err(BypassReason::UnmodeledLinkArgument(_))
+    ));
+}
+
 /// The grammar behind that: a number after `/STACK:` and `/Brepro`, with the
 /// case and the `-` spelling the linker itself accepts.
 #[test]
@@ -3798,6 +4226,43 @@ fn msvc_link_option_grammar_is_closed() {
         "@response.rsp",
     ] {
         assert!(!msvc_option_reads_no_file(refused), "{refused}");
+    }
+}
+
+/// `/EXPORT:` names a symbol and takes a closed list of attributes, so no value
+/// can hide a path. The linker's `-` spelling and its case-insensitive names
+/// are accepted.
+#[test]
+fn msvc_export_grammar_is_closed() {
+    for modeled in [
+        "/EXPORT:NvOptimusEnablement,DATA",
+        "/EXPORT:AmdPowerXpressRequestHighPerformance,DATA",
+        "-export:main",
+        "/EXPORT:entry=internal,@12,NONAME,PRIVATE",
+        "/EXPORT:?decorated@@YAXXZ",
+        "/EXPORT:forward=other.function",
+    ] {
+        assert!(msvc_export_reads_no_file(modeled), "{modeled}");
+    }
+    for refused in [
+        "",
+        "/EXPORT",
+        "/EXPORT:",
+        "/EXPORT:,DATA",
+        "/EXPORT:name,",
+        "/EXPORT:name,FILE",
+        "/EXPORT:name,@",
+        "/EXPORT:name,@x",
+        "/EXPORT:C:\\file",
+        "/EXPORT:dir\\name",
+        "/EXPORT:dir/name",
+        "/EXPORT:name=a:b",
+        "/EXPORT:\"name\"",
+        "/EXPORT:name DATA",
+        "/DEF:exports.def",
+        "EXPORT:name",
+    ] {
+        assert!(!msvc_export_reads_no_file(refused), "{refused}");
     }
 }
 
@@ -4252,6 +4717,21 @@ fn diagnostic_width_is_never_keyed() {
             );
         }
     }
+}
+
+#[test]
+fn terminal_urls_are_modeled_but_stay_keyed() {
+    let plain = width_action_with(None, &[], &[]);
+    let yes = width_action_with(None, &[], &["-Zterminal-urls=yes"]);
+    assert_ne!(plain.digest, yes.digest);
+    assert_eq!(
+        yes.digest,
+        width_action_with(None, &[], &["-Z", "terminal-urls=yes"]).digest
+    );
+    assert_ne!(
+        yes.digest,
+        width_action_with(None, &[], &["-Zterminal-urls=no"]).digest
+    );
 }
 
 #[test]
